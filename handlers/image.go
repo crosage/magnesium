@@ -54,7 +54,7 @@ func searchImages(ctx *fiber.Ctx) error {
 		req.SortOrder = "DESC"
 	}
 
-	images, count, err := database.SearchImages(
+	images, count, err := database.SearchImagesCurrent(
 		req.Tags,
 		req.ExcludedTags,
 		req.Page,

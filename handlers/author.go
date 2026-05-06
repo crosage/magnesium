@@ -25,7 +25,7 @@ const (
 var authorSyncGuards sync.Map
 
 func getAuthorsWithCount(ctx *fiber.Ctx) error {
-	authors, err := database.GetAuthorImageCounts()
+	authors, err := database.GetAuthorImageCountsCurrent()
 	if err != nil {
 		log.Error().Msg(err.Error())
 		return sendCommonResponse(ctx, 500, err.Error(), nil)
@@ -59,7 +59,7 @@ func refreshAuthorAvatars(ctx *fiber.Ctx) error {
 		}
 		seen[uid] = struct{}{}
 
-		author, err := database.GetAuthorByUID(uid)
+		author, err := database.GetAuthorByUIDCurrent(uid)
 		if err != nil {
 			log.Warn().Err(err).Str("uid", uid).Msg("Failed to load author before refreshing avatar")
 			continue
@@ -87,7 +87,7 @@ func refreshAuthorAvatars(ctx *fiber.Ctx) error {
 		}
 
 		now := time.Now().Unix()
-		if err = database.UpdateAuthorAvatarByUID(uid, avatarURL, now); err != nil {
+		if err = database.UpdateAuthorAvatarByUIDCurrent(uid, avatarURL, now); err != nil {
 			log.Warn().Err(err).Str("uid", uid).Msg("Failed to save refreshed author avatar")
 			continue
 		}
@@ -130,7 +130,7 @@ func getAuthorProfile(ctx *fiber.Ctx) error {
 }
 
 func buildAuthorProfile(uid string) (structs.Author, structs.AuthorProfileDetails, []string, []structs.FollowedAuthorWorkPreview, structs.AuthorSyncSummary, error) {
-	author, authorErr := database.GetAuthorByUID(uid)
+	author, authorErr := database.GetAuthorByUIDCurrent(uid)
 
 	userBody, profileAllBody, userErr, profileAllErr := fetchAuthorProfileBodies(uid)
 
@@ -158,7 +158,7 @@ func buildAuthorProfile(uid string) (structs.Author, structs.AuthorProfileDetail
 		syncSummary.InProgress = isAuthorProfileSyncRunning(uid)
 	}
 
-	refreshedAuthor, err := database.GetAuthorByUID(uid)
+	refreshedAuthor, err := database.GetAuthorByUIDCurrent(uid)
 	if err == nil {
 		author = refreshedAuthor
 	}
@@ -195,7 +195,7 @@ func buildAuthorRecentWorks(workIDs []string, maxItems int) []structs.FollowedAu
 			continue
 		}
 
-		image, err := database.GetImageById(pidInt)
+		image, err := database.GetImageByIdCurrent(pidInt)
 		if err != nil {
 			continue
 		}
@@ -259,7 +259,7 @@ func previewAuthorSyncSummary(workIDs []string) structs.AuthorSyncSummary {
 			continue
 		}
 
-		exists, err := database.CheckPidExists(pidInt)
+		exists, err := database.CheckPidExistsCurrent(pidInt)
 		if err != nil {
 			summary.Failed++
 			log.Warn().Err(err).Str("pid", pid).Msg("Failed to check image existence while preparing author sync preview")
@@ -345,14 +345,14 @@ func upsertAuthorFromPixiv(uid string, userBody map[string]interface{}, fallback
 		seed.AvatarNeedsFresh = false
 	}
 
-	author, err := database.GetOrCreateAuthor(seed)
+	author, err := database.GetOrCreateAuthorCurrent(seed)
 	if err != nil {
 		log.Warn().Err(err).Str("uid", uid).Msg("Failed to upsert Pixiv author")
 		return seed
 	}
 
 	if avatarURL != "" {
-		if err = database.UpdateAuthorAvatarByUID(uid, avatarURL, now); err == nil {
+		if err = database.UpdateAuthorAvatarByUIDCurrent(uid, avatarURL, now); err == nil {
 			author.AvatarURL = avatarURL
 			author.AvatarUpdatedAt = now
 			author.AvatarNeedsFresh = false
@@ -417,7 +417,7 @@ func syncAuthorWorksIntoDB(workIDs []string) structs.AuthorSyncSummary {
 			continue
 		}
 
-		exists, err := database.CheckPidExists(pidInt)
+		exists, err := database.CheckPidExistsCurrent(pidInt)
 		if err != nil {
 			log.Warn().Err(err).Str("pid", pid).Msg("Failed to check image existence before author sync")
 			continue

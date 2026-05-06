@@ -75,8 +75,8 @@ func unbookmarkImageHandler(ctx *fiber.Ctx) error {
 	}
 	if bookmarkID == "" {
 		pidInt, _ := strconv.Atoi(pid)
-		_ = database.UpdateImageBookmarkState(pidInt, false)
-		image, loadErr := database.GetImageById(pidInt)
+		_ = database.UpdateImageBookmarkStateCurrent(pidInt, false)
+		image, loadErr := database.GetImageByIdCurrent(pidInt)
 		if loadErr == nil {
 			return sendCommonResponse(ctx, fiber.StatusOK, "作品当前未收藏", map[string]interface{}{
 				"image":         image,
@@ -137,7 +137,7 @@ func refreshImageAfterPixivAction(pid string, fallbackBookmarkState bool) (inter
 	if _, err := fetchPixivIllustDataFromPixiv(pid, defaultPixivProxy); err != nil {
 		pidInt, convErr := strconv.Atoi(pid)
 		if convErr == nil {
-			_ = database.UpdateImageBookmarkState(pidInt, fallbackBookmarkState)
+			_ = database.UpdateImageBookmarkStateCurrent(pidInt, fallbackBookmarkState)
 		}
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func refreshImageAfterPixivAction(pid string, fallbackBookmarkState bool) (inter
 	if err != nil {
 		return nil, err
 	}
-	return database.GetImageById(pidInt)
+	return database.GetImageByIdCurrent(pidInt)
 }
 
 func fetchCurrentBookmarkID(pid string) (string, error) {

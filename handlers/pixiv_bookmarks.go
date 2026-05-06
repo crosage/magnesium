@@ -104,7 +104,7 @@ func fetchPixivBookmarksFromPixiv(userID string, page int, rest string, mode str
 }
 
 func enrichBookmarkRecommendationFromLocalImage(image structs.RecommendationImage) structs.RecommendationImage {
-	localImage, err := database.GetImageById(image.PID)
+	localImage, err := database.GetImageByIdCurrent(image.PID)
 	if err != nil {
 		return image
 	}

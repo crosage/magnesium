@@ -91,6 +91,75 @@ func getCurrentPixivUserID() (string, error) {
 	return userID, nil
 }
 
+func extractPixivDisplayNameFromCookie(cookie string) string {
+	cookie = strings.TrimSpace(cookie)
+	if cookie == "" {
+		return ""
+	}
+	cookie = strings.TrimPrefix(cookie, "PHPSESSID=")
+	parts := strings.SplitN(cookie, "_", 2)
+	if len(parts) == 0 {
+		return ""
+	}
+	if _, err := strconv.Atoi(parts[0]); err == nil {
+		return parts[0]
+	}
+	return strings.TrimSpace(parts[0])
+}
+
+func validatePixivSession(cookie string) (string, string, error) {
+	normalized := strings.TrimSpace(cookie)
+	if normalized == "" {
+		return "", "", fmt.Errorf("empty session")
+	}
+	if !strings.Contains(normalized, "=") {
+		normalized = "PHPSESSID=" + normalized
+	}
+
+	userID := extractPixivUserIDFromCookie(normalized)
+	if userID == "" {
+		return "", "", fmt.Errorf("failed to extract Pixiv user id from session")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://www.pixiv.net/", nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Cookie", normalized)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", "https://www.pixiv.net/")
+
+	client := &http.Client{
+		Transport: buildPixivTransport(defaultPixivProxy),
+		Timeout:   20 * time.Second,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 32768))
+	if readErr != nil {
+		return "", "", readErr
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", "", ErrPixivUnauthorized
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("unexpected Pixiv status: %d", resp.StatusCode)
+	}
+
+	bodyText := strings.ToLower(string(bodyBytes))
+	if strings.Contains(bodyText, "login") && strings.Contains(bodyText, "pixiv") {
+		return "", "", ErrPixivUnauthorized
+	}
+
+	displayName := extractPixivDisplayNameFromCookie(normalized)
+	return userID, displayName, nil
+}
+
 func triggerBackgroundIllustImports(pids []string, source string) {
 	for _, pid := range pids {
 		pid = strings.TrimSpace(pid)
@@ -103,7 +172,7 @@ func triggerBackgroundIllustImports(pids []string, source string) {
 			continue
 		}
 
-		exists, err := database.CheckPidExists(pidInt)
+		exists, err := database.CheckPidExistsCurrent(pidInt)
 		if err != nil {
 			log.Warn().Err(err).Str("pid", pid).Str("source", source).Msg("Failed to check illust existence before background import")
 			continue
@@ -138,23 +207,29 @@ func triggerBackgroundIllustImports(pids []string, source string) {
 }
 
 func getPixivUser(ctx *fiber.Ctx) error {
-	cookie, err := database.GetPixivCookie()
+	userCtx, err := requireRequestUser(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法确定当前用户", nil)
+	}
+
+	cookie, err := database.GetPixivCookieByUserID(userCtx.User.ID)
 	if err != nil {
 		log.Error().Msg(err.Error())
 		return sendCommonResponse(ctx, 500, err.Error(), nil)
 	}
-	parts := strings.Split(cookie, "_")
-	username := ""
-	if len(parts) > 0 {
-		username = parts[0]
-	}
+	username := extractPixivUserIDFromCookie(cookie)
 	return sendCommonResponse(ctx, 200, "success", map[string]interface{}{
 		"username": username,
 	})
 }
 
 func getPixivCookie(ctx *fiber.Ctx) error {
-	cookie, err := database.GetPixivCookie()
+	userCtx, err := requireRequestUser(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法确定当前用户", nil)
+	}
+
+	cookie, err := database.GetPixivCookieByUserID(userCtx.User.ID)
 	if err != nil {
 		log.Error().Msg(err.Error())
 		return sendCommonResponse(ctx, 500, err.Error(), nil)
@@ -285,7 +360,7 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 	}
 	log.Debug().Msg("Successfully extracted illust data from 'body' field.")
 	pidstr, err := strconv.Atoi(pid)
-	exists, err := database.CheckPidExists(pidstr)
+	exists, err := database.CheckPidExistsCurrent(pidstr)
 	print(exists)
 	if err != nil {
 		return nil, fmt.Errorf("error checking pid %s existence: %w", pid, err)
@@ -301,7 +376,7 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 		UID:  getUserIdFromPixivIllust(pixivIllustData),
 	}
 
-	author, err := database.GetOrCreateAuthor(authorInfo)
+	author, err := database.GetOrCreateAuthorCurrent(authorInfo)
 
 	if err != nil {
 		return nil, fmt.Errorf("error getting or creating author for pid %s: %w", pid, err)
@@ -311,7 +386,7 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 		if avatarErr != nil {
 			log.Warn().Err(avatarErr).Str("uid", author.UID).Msg("Failed to refresh author avatar")
 		} else if avatarURL != "" {
-			if updateErr := database.UpdateAuthorAvatarByUID(author.UID, avatarURL, time.Now().Unix()); updateErr != nil {
+			if updateErr := database.UpdateAuthorAvatarByUIDCurrent(author.UID, avatarURL, time.Now().Unix()); updateErr != nil {
 				log.Warn().Err(updateErr).Str("uid", author.UID).Msg("Failed to persist author avatar")
 			} else {
 				author.AvatarURL = avatarURL
@@ -322,16 +397,16 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 	}
 
 	if exists {
-		err = database.UpdateImage(pidstr, name, author.ID, bookmarkCount, isBookmarked, publishedAt, urls)
+		err = database.UpdateImageCurrent(pidstr, name, author.ID, bookmarkCount, isBookmarked, publishedAt, urls)
 		if err != nil {
 			return nil, fmt.Errorf("error updating image record for pid %s: %w", pid, err)
 		}
-		err = database.DeleteImageTags(pidstr)
+		err = database.DeleteImageTagsCurrent(pidstr)
 		if err != nil {
 			return nil, fmt.Errorf("error clearing old tags for pid %s: %w", pid, err)
 		}
 	} else {
-		_, err = database.CreateImage(pidstr, name, author.ID, bookmarkCount, isBookmarked, publishedAt, urls)
+		_, err = database.CreateImageCurrent(pidstr, name, author.ID, bookmarkCount, isBookmarked, publishedAt, urls)
 		if err != nil {
 			return nil, fmt.Errorf("error creating image record for pid %s: %w", pid, err)
 		}
@@ -339,17 +414,17 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 
 	tags := getTagsFromPixivIllust(pixivIllustData)
 	for _, tagName := range tags {
-		tid, err := database.GetOrCreateTagIdByName(tagName)
+		tid, err := database.GetOrCreateTagIdByNameCurrent(tagName)
 		if err != nil {
 			return nil, fmt.Errorf("error getting or creating tag id for tag '%s' (pid %s): %w", tagName, pid, err)
 		}
-		err = database.InsertImageTag(pidstr, tid)
+		err = database.InsertImageTagCurrent(pidstr, tid)
 		if err != nil {
 			return nil, fmt.Errorf("error inserting image-tag link for pid %s, tag id %d: %w", pid, tid, err)
 		}
 	}
 
-	if err = database.ReplacePagesByPid(pidstr, pageCount); err != nil {
+	if err = database.ReplacePagesByPidCurrent(pidstr, pageCount); err != nil {
 		return nil, fmt.Errorf("error syncing image pages for pid %s: %w", pid, err)
 	}
 	return pixivIllustData, nil
@@ -491,7 +566,7 @@ func getNormalizedImageByPid(ctx *fiber.Ctx) error {
 		return sendCommonResponse(ctx, fiber.StatusBadRequest, "閺冪姵鏅ラ惃?PID", nil)
 	}
 
-	existsLocally, existsErr := database.CheckPidExists(pid)
+	existsLocally, existsErr := database.CheckPidExistsCurrent(pid)
 	if existsErr != nil {
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("濡偓閺屻儰缍旈崫浣规Ц閸氾箑鐡ㄩ崷銊ャ亼鐠? %v", existsErr), nil)
 	}
@@ -510,7 +585,7 @@ func getNormalizedImageByPid(ctx *fiber.Ctx) error {
 		log.Warn().Err(fetchErr).Str("pid", pidStr).Msg("Failed to refresh image detail from Pixiv, falling back to local DB")
 	}
 
-	image, err := database.GetImageById(pid)
+	image, err := database.GetImageByIdCurrent(pid)
 	if err != nil {
 		return sendCommonResponse(ctx, fiber.StatusNotFound, fmt.Sprintf("鐠囪褰囨担婊冩惂鐠囷附鍎忔径杈Е: %v", err), nil)
 	}
@@ -1040,7 +1115,7 @@ func upsertFollowedAuthorFromPixiv(userMap map[string]interface{}) structs.Autho
 		AvatarURL:       avatarURL,
 		AvatarUpdatedAt: now,
 	}
-	author, err := database.GetOrCreateAuthor(seed)
+	author, err := database.GetOrCreateAuthorCurrent(seed)
 	if err != nil {
 		log.Warn().Err(err).Str("uid", uid).Msg("Failed to upsert followed author")
 		seed.AvatarNeedsFresh = avatarURL == ""
@@ -1048,7 +1123,7 @@ func upsertFollowedAuthorFromPixiv(userMap map[string]interface{}) structs.Autho
 	}
 
 	if avatarURL != "" {
-		if err = database.UpdateAuthorAvatarByUID(uid, avatarURL, now); err != nil {
+		if err = database.UpdateAuthorAvatarByUIDCurrent(uid, avatarURL, now); err != nil {
 			log.Warn().Err(err).Str("uid", uid).Msg("Failed to persist followed author avatar")
 		} else {
 			author.AvatarURL = avatarURL
@@ -1230,7 +1305,7 @@ func fetchFollowLatestIllustsFromPixiv(page int, mode, lang, userID string) ([]s
 			continue
 		}
 
-		already, err := database.CheckPidExists(pid)
+		already, err := database.CheckPidExistsCurrent(pid)
 		if err != nil {
 			return nil, err
 		}
@@ -1240,7 +1315,7 @@ func fetchFollowLatestIllustsFromPixiv(page int, mode, lang, userID string) ([]s
 			}
 		}
 
-		image, err := database.GetImageById(pid)
+		image, err := database.GetImageByIdCurrent(pid)
 		if err != nil {
 			return nil, err
 		}
@@ -2496,7 +2571,7 @@ func extractStringList(value interface{}) []string {
 func updateAllPixivImages(concurrencyLimit int) error {
 	log.Info().Msg("Starting update process for all Pixiv images")
 
-	pids, err := database.GetAllPids()
+	pids, err := database.GetAllPidsCurrent()
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get all PIDs from database") // Structured error logging
 		return fmt.Errorf("failed to get pids to update: %w", err)
@@ -2614,7 +2689,7 @@ func updateAllPixivImagesChecker(concurrencyLimit int) error {
 	// 鐠囥儱鍤遍弫棰佺矌閻劋绨崘宥嗩偧閺屻儴顕梑ookmark娑?閻ㄥ嫮鏁炬担婊堝櫢閺傛媽骞忛崣鏍电礉闁灝鍘ら崶鐘电秹缂佹粓妫舵０妯荤梾閼惧嘲褰囬崚鏉挎禈閻?
 	log.Info().Msg("Starting update process for all Pixiv images")
 
-	pids, err := database.GetPidsByBookmarkRange(0, 0)
+	pids, err := database.GetPidsByBookmarkRangeCurrent(0, 0)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get all PIDs from database") // Structured error logging
 		return fmt.Errorf("failed to get pids to update: %w", err)

@@ -4,15 +4,15 @@ import (
 	"go_/structs"
 )
 
-func GetPageByPid(pid int) ([]structs.Page, error) {
+func GetPageByPid(ownerUserID int, pid int) ([]structs.Page, error) {
 	var pages []structs.Page
 	rows, err := db.Query(`
 		SELECT p.id,p.image_id,p.page_id
 		FROM page p 
 		INNER JOIN image i ON p.image_id=i.pid
-		WHERE i.pid=?
+		WHERE p.owner_user_id = ? AND i.owner_user_id = ? AND i.pid=?
 		ORDER BY p.page_id ASC
-	`, pid)
+	`, ownerUserID, ownerUserID, pid)
 	if err != nil {
 		return nil, err
 	}
@@ -27,7 +27,15 @@ func GetPageByPid(pid int) ([]structs.Page, error) {
 	return pages, nil
 }
 
-func GetPagesByPids(pids []int) (map[int][]structs.Page, error) {
+func GetPageByPidCurrent(pid int) ([]structs.Page, error) {
+	ownerUserID, err := currentOwnerUserID()
+	if err != nil {
+		return nil, err
+	}
+	return GetPageByPid(ownerUserID, pid)
+}
+
+func GetPagesByPids(ownerUserID int, pids []int) (map[int][]structs.Page, error) {
 	pagesByPid := make(map[int][]structs.Page)
 	pids = uniqueInts(pids)
 	if len(pids) == 0 {
@@ -42,9 +50,9 @@ func GetPagesByPids(pids []int) (map[int][]structs.Page, error) {
 	rows, err := db.Query(`
 		SELECT p.id,p.image_id,p.page_id
 		FROM page p
-		WHERE p.image_id IN (`+buildPlaceholders(len(pids))+`)
+		WHERE p.owner_user_id = ? AND p.image_id IN (`+buildPlaceholders(len(pids))+`)
 		ORDER BY p.image_id,p.page_id ASC
-	`, args...)
+	`, append([]interface{}{ownerUserID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +71,15 @@ func GetPagesByPids(pids []int) (map[int][]structs.Page, error) {
 	return pagesByPid, nil
 }
 
-func ReplacePagesByPid(pid int, pageCount int) error {
+func GetPagesByPidsCurrent(pids []int) (map[int][]structs.Page, error) {
+	ownerUserID, err := currentOwnerUserID()
+	if err != nil {
+		return nil, err
+	}
+	return GetPagesByPids(ownerUserID, pids)
+}
+
+func ReplacePagesByPid(ownerUserID int, pid int, pageCount int) error {
 	if pageCount <= 0 {
 		pageCount = 1
 	}
@@ -78,13 +94,14 @@ func ReplacePagesByPid(pid int, pageCount int) error {
 		}
 	}()
 
-	if _, err = tx.Exec("DELETE FROM page WHERE image_id = ?", pid); err != nil {
+	if _, err = tx.Exec("DELETE FROM page WHERE owner_user_id = ? AND image_id = ?", ownerUserID, pid); err != nil {
 		return err
 	}
 
 	for pageID := 0; pageID < pageCount; pageID++ {
 		if _, err = tx.Exec(
-			"INSERT INTO page (image_id, page_id) VALUES (?, ?)",
+			"INSERT INTO page (owner_user_id, image_id, page_id) VALUES (?, ?, ?)",
+			ownerUserID,
 			pid,
 			pageID,
 		); err != nil {
@@ -93,6 +110,14 @@ func ReplacePagesByPid(pid int, pageCount int) error {
 	}
 
 	return tx.Commit()
+}
+
+func ReplacePagesByPidCurrent(pid int, pageCount int) error {
+	ownerUserID, err := currentOwnerUserID()
+	if err != nil {
+		return err
+	}
+	return ReplacePagesByPid(ownerUserID, pid, pageCount)
 }
 
 func UpdatePage(id, newPageNum int) error {

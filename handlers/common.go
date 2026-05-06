@@ -13,9 +13,13 @@ func InitHandlers(app *fiber.App) {
 		AllowOrigins: "*",
 		AllowMethods: "GET, POST, PUT, DELETE",
 	}))
+	app.Get("/api/users", listAppUsers)
+	app.Post("/api/users", createAppUser)
+	app.Post("/api/users/switch", switchActiveUser)
+	app.Post("/api/auth/session", loginWithPixivSession)
 	app.Get("/api/pixiv/cookie", getPixivCookie)
 	app.Get("/api/pixiv/lognow", getPixivUser)
-	app.Post("/api/pixiv/cookie", updatePixivCookie)
+	app.Post("/api/pixiv/cookie", updateCurrentUserPixivCookie)
 	app.Get("/api/pixiv/image/update", triggerUpdateAllHandler)
 	app.Get("/api/pixiv/image/checker", triggerUpdateAllHandlerChecker)
 	app.Get("/api/image/proxy", proxyPixivImage)

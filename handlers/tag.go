@@ -24,7 +24,7 @@ func getTagsWithPagination(ctx *fiber.Ctx) error {
 	if req.PageSize <= 0 {
 		req.PageSize = 20
 	}
-	tags, err := database.GetTags(req.Page, req.PageSize)
+	tags, err := database.GetTagsCurrent(req.Page, req.PageSize)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).SendString(err.Error())
 	}
@@ -35,7 +35,7 @@ func getTagsWithPagination(ctx *fiber.Ctx) error {
 }
 
 func getTagsWithCount(ctx *fiber.Ctx) error {
-	tags, err := database.GetTagCounts()
+	tags, err := database.GetTagCountsCurrent()
 	if err != nil {
 		log.Error().Msg(err.Error())
 		return sendCommonResponse(ctx, 500, "错误", nil)

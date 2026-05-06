@@ -8,7 +8,7 @@ import (
 )
 
 func getSystemSummary(ctx *fiber.Ctx) error {
-	summary, err := database.GetSystemSummaryRow()
+	summary, err := database.GetSystemSummaryRowCurrent()
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to load system summary")
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "读取系统摘要失败", nil)
