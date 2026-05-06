@@ -1,1 +1,15 @@
 utils/config.go
+
+# Local database runtime files
+*.db-shm
+*.db-wal
+
+# Local IDE metadata
+.idea/
+
+# Local smoke tests / credentials
+__cookie_check.go
+
+# Build artifacts
+*.exe
+pixiv-helper-backend-*

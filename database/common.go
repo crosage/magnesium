@@ -4,13 +4,19 @@ import (
 	"database/sql"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/rs/zerolog/log"
+	"os"
+	"strings"
 )
 
 var db *sql.DB
 
 func InitDatabase() {
 	var err error
-	db, err = sql.Open("sqlite3", "./database.db")
+	dbPath := strings.TrimSpace(os.Getenv("PIXIV_HELPER_DB"))
+	if dbPath == "" {
+		dbPath = "./database.db"
+	}
+	db, err = sql.Open("sqlite3", dbPath)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Fail to open database")
 	}
@@ -25,28 +31,27 @@ func InitDatabase() {
 
 	createTables()
 }
+
 func createTables() {
-	// 创建Lib表
-	_, err := db.Exec(`
-	CREATE TABLE IF NOT EXISTS local_gallery(
-	    id INTEGER PRIMARY KEY,
-		path Text
-	)
-	`)
+	_, err := db.Exec(`DROP TABLE IF EXISTS local_gallery`)
 	if err != nil {
 		log.Fatal().Err(err)
 	}
-	// 创建Author表
+
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS author (
 		id INTEGER PRIMARY KEY,
 		name TEXT,
-		uid TEXT
+		uid TEXT,
+		avatar_url TEXT DEFAULT "",
+		avatar_updated_at INTEGER DEFAULT 0
 	);`)
 	if err != nil {
 		log.Fatal().Err(err)
 	}
-	// 创建Tag表
+	ensureColumnExists("author", "avatar_url", `ALTER TABLE author ADD COLUMN avatar_url TEXT DEFAULT ""`)
+	ensureColumnExists("author", "avatar_updated_at", `ALTER TABLE author ADD COLUMN avatar_updated_at INTEGER DEFAULT 0`)
+
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS tag (
 		id INTEGER PRIMARY KEY,
@@ -57,7 +62,6 @@ func createTables() {
 		log.Fatal().Err(err)
 	}
 
-	// 创建Image表
 	_, err = db.Exec(`
     CREATE TABLE IF NOT EXISTS image (
         id INTEGER PRIMARY KEY,
@@ -66,7 +70,7 @@ func createTables() {
         name TEXT,
         bookmark_count INTEGER DEFAULT 0,
         is_bookmarked BOOLEAN DEFAULT FALSE,
-        local BOOLEAN DEFAULT FALSE,
+        published_at INTEGER DEFAULT 0,
         url_original TEXT,
         url_mini TEXT,
         url_thumb TEXT,
@@ -78,8 +82,8 @@ func createTables() {
 	if err != nil {
 		log.Fatal().Err(err)
 	}
+	ensureColumnExists("image", "published_at", `ALTER TABLE image ADD COLUMN published_at INTEGER DEFAULT 0`)
 
-	// 创建Page表
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS page (
 		id INTEGER PRIMARY KEY,
@@ -91,7 +95,6 @@ func createTables() {
 		log.Fatal().Err(err)
 	}
 
-	// 创建ImageTag中间表
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS image_tag (
 		id INTEGER PRIMARY KEY,
@@ -106,11 +109,39 @@ func createTables() {
 
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS configuration (
-		id INTEGER PRIMARY KEY, -- Or SERIAL PRIMARY KEY for PostgreSQL, INT AUTO_INCREMENT PRIMARY KEY for MySQL
+		id INTEGER PRIMARY KEY,
 		key TEXT UNIQUE NOT NULL,
 		value TEXT
 	);`)
 	if err != nil {
 		log.Fatal().Err(err)
 	}
+}
+
+func ensureColumnExists(table string, column string, alterSQL string) {
+	_, err := db.Exec(alterSQL)
+	if err == nil {
+		return
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		return
+	}
+	log.Fatal().Err(err).Str("table", table).Str("column", column).Msg("Failed to ensure column exists")
+}
+
+func uniqueInts(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+
+	seen := make(map[int]struct{}, len(values))
+	unique := make([]int, 0, len(values))
+	for _, value := range values {
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		unique = append(unique, value)
+	}
+	return unique
 }

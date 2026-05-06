@@ -7,7 +7,9 @@ type Image struct {
 	Name          string    `json:"name"`
 	BookmarkCount int       `json:"bookmark_count"`
 	IsBookmarked  bool      `json:"is_bookmarked"`
-	Local         bool      `json:"local"`
+	PublishedAt   int64     `json:"published_at"`
+	UpdatedAt     int64     `json:"updated_at"`
+	NeedsRefresh  bool      `json:"needs_refresh"`
 	URLs          ImageURLs `json:"urls"`
 	Tags          []Tag     `json:"tags"`
 	Pages         []Page    `json:"pages"`
