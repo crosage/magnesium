@@ -15,15 +15,15 @@ func GetSystemSummaryRow(ownerUserID int) (SystemSummaryRow, error) {
 
 	err := db.QueryRow(`
 		SELECT
-			(SELECT COUNT(*) FROM image WHERE owner_user_id = ?) AS image_total,
-			(SELECT COUNT(*) FROM author WHERE owner_user_id = ?) AS author_total,
-			(SELECT COUNT(*) FROM image WHERE owner_user_id = ? AND is_bookmarked = 1) AS bookmarked_total,
+			(SELECT COUNT(*) FROM image) AS image_total,
+			(SELECT COUNT(*) FROM author) AS author_total,
+			(SELECT COUNT(*) FROM image_user_state WHERE user_id = ? AND is_bookmarked = 1) AS bookmarked_total,
 			(
 				SELECT COUNT(*)
 				FROM image
-				WHERE owner_user_id = ? AND COALESCE(NULLIF(CAST(published_at AS INTEGER), 0), CAST(updated_at AS INTEGER), 0) >= ?
+				WHERE COALESCE(NULLIF(CAST(published_at AS INTEGER), 0), CAST(updated_at AS INTEGER), 0) >= ?
 			) AS recent_24h_added
-	`, ownerUserID, ownerUserID, ownerUserID, ownerUserID, recentCutoff).Scan(
+	`, ownerUserID, recentCutoff).Scan(
 		&row.ImageTotal,
 		&row.AuthorTotal,
 		&row.BookmarkedTotal,

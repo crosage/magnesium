@@ -36,9 +36,7 @@ func searchImages(ctx *fiber.Ctx) error {
 			Err(err).
 			Bytes("body", rawBody).
 			Msg("Failed to parse image search request")
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "cannot parse JSON",
-		})
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "cannot parse JSON", nil)
 	}
 
 	if req.Page <= 0 {
@@ -72,10 +70,10 @@ func searchImages(ctx *fiber.Ctx) error {
 	)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to search images")
-		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "查询图片时发生错误", nil)
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "search images failed", nil)
 	}
 
-	return sendCommonResponse(ctx, fiber.StatusOK, "成功", map[string]interface{}{
+	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"images": images,
 		"total":  count,
 	})

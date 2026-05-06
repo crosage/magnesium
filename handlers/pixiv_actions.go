@@ -30,31 +30,44 @@ type imageBookmarkRequest struct {
 }
 
 func bookmarkImageHandler(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	pid := strings.TrimSpace(ctx.Params("pid"))
 	if pid == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缺少 PID", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "missing pid", nil)
 	}
 
 	var req imageBookmarkRequest
 	if len(ctx.Body()) > 0 {
-		if err := ctx.BodyParser(&req); err != nil {
-			return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法解析收藏请求", nil)
+		if err = ctx.BodyParser(&req); err != nil {
+			return sendCommonResponse(ctx, fiber.StatusBadRequest, "invalid bookmark request", nil)
 		}
 	}
 
-	result, err := addPixivBookmark(pid, req.Private, req.Comment, req.Tags)
+	result, err := addPixivBookmark(pid, req.Private, req.Comment, req.Tags, pixivCtx.Cookie)
 	if err != nil {
 		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "收藏作品失败")
+		return handlePixivActionError(ctx, err, "failed to bookmark image")
+	}
+	pidInt, convErr := strconv.Atoi(pid)
+	if convErr == nil {
+		bookmarkID := firstString(result["bookmark_id"])
+		if bodyMap, ok := result["body"].(map[string]interface{}); ok {
+			bookmarkID = firstString(bookmarkID, bodyMap["bookmark_id"], bodyMap["bookmarkId"], bodyMap["id"])
+		}
+		_ = database.UpsertImageUserStateCurrent(pidInt, true, bookmarkID)
 	}
 
-	image, err := refreshImageAfterPixivAction(pid, true)
+	image, err := refreshImageAfterPixivAction(pid, true, pixivCtx.Cookie)
 	if err != nil {
 		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "收藏成功，但刷新作品状态失败")
+		return handlePixivActionError(ctx, err, "bookmark succeeded but image refresh failed")
 	}
 
-	return sendCommonResponse(ctx, fiber.StatusOK, "成功收藏作品", map[string]interface{}{
+	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"image":          image,
 		"action_result":  result,
 		"is_bookmarked":  true,
@@ -63,44 +76,52 @@ func bookmarkImageHandler(ctx *fiber.Ctx) error {
 }
 
 func unbookmarkImageHandler(ctx *fiber.Ctx) error {
-	pid := strings.TrimSpace(ctx.Params("pid"))
-	if pid == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缺少 PID", nil)
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
 	}
 
-	bookmarkID, err := fetchCurrentBookmarkID(pid)
+	pid := strings.TrimSpace(ctx.Params("pid"))
+	if pid == "" {
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "missing pid", nil)
+	}
+
+	bookmarkID, err := fetchCurrentBookmarkID(pid, pixivCtx.Cookie)
 	if err != nil {
 		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "读取收藏状态失败")
+		return handlePixivActionError(ctx, err, "failed to load bookmark state")
 	}
 	if bookmarkID == "" {
 		pidInt, _ := strconv.Atoi(pid)
-		_ = database.UpdateImageBookmarkStateCurrent(pidInt, false)
+		_ = database.UpsertImageUserStateCurrent(pidInt, false, "")
 		image, loadErr := database.GetImageByIdCurrent(pidInt)
 		if loadErr == nil {
-			return sendCommonResponse(ctx, fiber.StatusOK, "作品当前未收藏", map[string]interface{}{
+			return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 				"image":         image,
 				"is_bookmarked": false,
 			})
 		}
-		return sendCommonResponse(ctx, fiber.StatusOK, "作品当前未收藏", map[string]interface{}{
+		return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 			"is_bookmarked": false,
 		})
 	}
 
-	result, err := deletePixivBookmark(pid, bookmarkID)
+	result, err := deletePixivBookmark(pid, bookmarkID, pixivCtx.Cookie)
 	if err != nil {
 		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "取消收藏失败")
+		return handlePixivActionError(ctx, err, "failed to remove bookmark")
+	}
+	if pidInt, convErr := strconv.Atoi(pid); convErr == nil {
+		_ = database.UpsertImageUserStateCurrent(pidInt, false, "")
 	}
 
-	image, err := refreshImageAfterPixivAction(pid, false)
+	image, err := refreshImageAfterPixivAction(pid, false, pixivCtx.Cookie)
 	if err != nil {
 		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "取消收藏成功，但刷新作品状态失败")
+		return handlePixivActionError(ctx, err, "bookmark removal succeeded but image refresh failed")
 	}
 
-	return sendCommonResponse(ctx, fiber.StatusOK, "成功取消收藏", map[string]interface{}{
+	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"image":         image,
 		"action_result": result,
 		"is_bookmarked": false,
@@ -108,36 +129,11 @@ func unbookmarkImageHandler(ctx *fiber.Ctx) error {
 	})
 }
 
-func likeImageHandler(ctx *fiber.Ctx) error {
-	pid := strings.TrimSpace(ctx.Params("pid"))
-	if pid == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缺少 PID", nil)
-	}
-
-	result, err := likePixivIllust(pid)
-	if err != nil {
-		recordRecentFailure()
-		return handlePixivActionError(ctx, err, "点赞作品失败")
-	}
-
-	alreadyLiked := false
-	if bodyMap, ok := result["body"].(map[string]interface{}); ok {
-		alreadyLiked = firstBool(bodyMap["is_liked"])
-	}
-
-	return sendCommonResponse(ctx, fiber.StatusOK, "成功发送点赞请求", map[string]interface{}{
-		"pid":                    pid,
-		"already_liked":          alreadyLiked,
-		"action_result":          result,
-		"reload_recommendations": true,
-	})
-}
-
-func refreshImageAfterPixivAction(pid string, fallbackBookmarkState bool) (interface{}, error) {
-	if _, err := fetchPixivIllustDataFromPixiv(pid, defaultPixivProxy); err != nil {
+func refreshImageAfterPixivAction(pid string, fallbackBookmarkState bool, pixivCookie string) (interface{}, error) {
+	if _, err := fetchPixivIllustDataFromPixivWithCookie(pid, defaultPixivProxy, pixivCookie); err != nil {
 		pidInt, convErr := strconv.Atoi(pid)
 		if convErr == nil {
-			_ = database.UpdateImageBookmarkStateCurrent(pidInt, fallbackBookmarkState)
+			_ = database.UpsertImageUserStateCurrent(pidInt, fallbackBookmarkState, "")
 		}
 		return nil, err
 	}
@@ -149,8 +145,8 @@ func refreshImageAfterPixivAction(pid string, fallbackBookmarkState bool) (inter
 	return database.GetImageByIdCurrent(pidInt)
 }
 
-func fetchCurrentBookmarkID(pid string) (string, error) {
-	illustData, err := fetchPixivIllustDataFromPixiv(pid, defaultPixivProxy)
+func fetchCurrentBookmarkID(pid string, pixivCookie string) (string, error) {
+	illustData, err := fetchPixivIllustDataFromPixivWithCookie(pid, defaultPixivProxy, pixivCookie)
 	if err != nil {
 		return "", err
 	}
@@ -170,8 +166,8 @@ func fetchCurrentBookmarkID(pid string) (string, error) {
 	}
 }
 
-func addPixivBookmark(pid string, private bool, comment string, tags []string) (map[string]interface{}, error) {
-	csrfToken, err := fetchPixivCSRFToken(defaultPixivProxy)
+func addPixivBookmark(pid string, private bool, comment string, tags []string, pixivCookie string) (map[string]interface{}, error) {
+	csrfToken, err := fetchPixivCSRFToken(defaultPixivProxy, pixivCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -194,11 +190,12 @@ func addPixivBookmark(pid string, private bool, comment string, tags []string) (
 		csrfToken,
 		payload,
 		defaultPixivProxy,
+		pixivCookie,
 	)
 }
 
-func deletePixivBookmark(pid string, bookmarkID string) (map[string]interface{}, error) {
-	csrfToken, err := fetchPixivCSRFToken(defaultPixivProxy)
+func deletePixivBookmark(pid string, bookmarkID string, pixivCookie string) (map[string]interface{}, error) {
+	csrfToken, err := fetchPixivCSRFToken(defaultPixivProxy, pixivCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -212,29 +209,11 @@ func deletePixivBookmark(pid string, bookmarkID string) (map[string]interface{},
 		csrfToken,
 		form,
 		defaultPixivProxy,
+		pixivCookie,
 	)
 }
 
-func likePixivIllust(pid string) (map[string]interface{}, error) {
-	csrfToken, err := fetchPixivCSRFToken(defaultPixivProxy)
-	if err != nil {
-		return nil, err
-	}
-
-	payload := map[string]interface{}{
-		"illust_id": pid,
-	}
-
-	return doPixivJSONPost(
-		"https://www.pixiv.net/ajax/illusts/like",
-		fmt.Sprintf("https://www.pixiv.net/artworks/%s", pid),
-		csrfToken,
-		payload,
-		defaultPixivProxy,
-	)
-}
-
-func fetchPixivCSRFToken(proxyStr string) (string, error) {
+func fetchPixivCSRFToken(proxyStr string, pixivCookie string) (string, error) {
 	client, err := newPixivHTTPClient(proxyStr)
 	if err != nil {
 		return "", err
@@ -244,7 +223,7 @@ func fetchPixivCSRFToken(proxyStr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: create csrf token request: %w", ErrInternalSetupFailed, err)
 	}
-	if err := setPixivHeaders(req, "csrf"); err != nil {
+	if err = setPixivHeadersWithCookie(req, pixivCookie, "csrf"); err != nil {
 		return "", err
 	}
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
@@ -333,7 +312,7 @@ func extractPixivCSRFTokenFromNextData(bodyBytes []byte) string {
 	return token
 }
 
-func doPixivJSONPost(endpoint string, referer string, csrfToken string, payload map[string]interface{}, proxyStr string) (map[string]interface{}, error) {
+func doPixivJSONPost(endpoint string, referer string, csrfToken string, payload map[string]interface{}, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	bodyBytes, err := jsoniter.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal pixiv json payload: %w", err)
@@ -346,10 +325,10 @@ func doPixivJSONPost(endpoint string, referer string, csrfToken string, payload 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("x-csrf-token", csrfToken)
-	return executePixivActionRequest(req, referer, proxyStr)
+	return executePixivActionRequest(req, referer, proxyStr, pixivCookie)
 }
 
-func doPixivFormPost(endpoint string, referer string, csrfToken string, form url.Values, proxyStr string) (map[string]interface{}, error) {
+func doPixivFormPost(endpoint string, referer string, csrfToken string, form url.Values, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("%w: create pixiv form request: %w", ErrInternalSetupFailed, err)
@@ -357,16 +336,16 @@ func doPixivFormPost(endpoint string, referer string, csrfToken string, form url
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("x-csrf-token", csrfToken)
-	return executePixivActionRequest(req, referer, proxyStr)
+	return executePixivActionRequest(req, referer, proxyStr, pixivCookie)
 }
 
-func executePixivActionRequest(req *http.Request, referer string, proxyStr string) (map[string]interface{}, error) {
+func executePixivActionRequest(req *http.Request, referer string, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	client, err := newPixivHTTPClient(proxyStr)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := setPixivHeaders(req, "action"); err != nil {
+	if err = setPixivHeadersWithCookie(req, pixivCookie, "action"); err != nil {
 		return nil, err
 	}
 	if referer != "" {
@@ -394,7 +373,7 @@ func executePixivActionRequest(req *http.Request, referer string, proxyStr strin
 	}
 
 	var result map[string]interface{}
-	if err := jsoniter.Unmarshal(bodyBytes, &result); err != nil {
+	if err = jsoniter.Unmarshal(bodyBytes, &result); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPixivParseFailed, err)
 	}
 
@@ -423,7 +402,7 @@ func newPixivHTTPClient(proxyStr string) (*http.Client, error) {
 func handlePixivActionError(ctx *fiber.Ctx, err error, message string) error {
 	log.Warn().Err(err).Msg(message)
 	if isPixivAuthFailure(err) {
-		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 已失效或权限不足，请先更新 cookie", nil)
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session is invalid or expired", nil)
 	}
 	return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("%s: %v", message, err), nil)
 }

@@ -13,15 +13,23 @@ import (
 
 const imageRefreshInterval = 30 * 24 * time.Hour
 
-func CreateImage(ownerUserID int, pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) (int, error) {
+func CreateImage(pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) (int, error) {
 	nowUnix := time.Now().Unix()
 	result, err := db.Exec(`
-        INSERT INTO image(owner_user_id, pid, author_id, name, url_original,url_mini, url_thumb, url_small, url_regular,updated_at,bookmark_count,is_bookmarked,published_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?)`,
-		ownerUserID, pid, authorId, name, urls.Original, urls.Mini, urls.Thumb, urls.Small, urls.Regular, nowUnix, bookmarkCount, isBookmarked, publishedAt)
+        INSERT INTO image(pid, author_id, name, url_original,url_mini, url_thumb, url_small, url_regular,updated_at,bookmark_count,is_bookmarked,published_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?)`,
+		pid, authorId, name, urls.Original, urls.Mini, urls.Thumb, urls.Small, urls.Regular, nowUnix, bookmarkCount, isBookmarked, publishedAt)
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute insert for pid %d: %w", pid, err)
 	}
+
+	userID, userErr := currentOwnerUserID()
+	if userErr == nil {
+		if err = UpsertImageUserState(userID, pid, isBookmarked, ""); err != nil {
+			return 0, fmt.Errorf("failed to persist image user state for pid %d: %w", pid, err)
+		}
+	}
+
 	id, err := result.LastInsertId()
 	if err != nil {
 		return 0, fmt.Errorf("failed to get last insert id for pid %d: %w", pid, err)
@@ -30,21 +38,17 @@ func CreateImage(ownerUserID int, pid int, name string, authorId int, bookmarkCo
 }
 
 func CreateImageCurrent(pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) (int, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return 0, err
-	}
-	return CreateImage(ownerUserID, pid, name, authorId, bookmarkCount, isBookmarked, publishedAt, urls)
+	return CreateImage(pid, name, authorId, bookmarkCount, isBookmarked, publishedAt, urls)
 }
 
-func UpdateImage(ownerUserID int, pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) error {
+func UpdateImage(pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) error {
 	nowUnix := time.Now().Unix()
 	result, err := db.Exec(`
         UPDATE image
         SET author_id = ?, name = ?, url_original = ?, url_mini = ?,
             url_thumb = ?, url_small = ?, url_regular = ?, updated_at = ?, bookmark_count = ?, is_bookmarked = ?, published_at = ?
-        WHERE owner_user_id = ? AND pid = ?`,
-		authorId, name, urls.Original, urls.Mini, urls.Thumb, urls.Small, urls.Regular, nowUnix, bookmarkCount, isBookmarked, publishedAt, ownerUserID, pid)
+        WHERE pid = ?`,
+		authorId, name, urls.Original, urls.Mini, urls.Thumb, urls.Small, urls.Regular, nowUnix, bookmarkCount, isBookmarked, publishedAt, pid)
 	if err != nil {
 		return fmt.Errorf("failed to execute update for pid %d: %w", pid, err)
 	}
@@ -58,27 +62,21 @@ func UpdateImage(ownerUserID int, pid int, name string, authorId int, bookmarkCo
 		return fmt.Errorf("update failed for pid %d: record not found (or data was identical)", pid)
 	}
 
+	userID, userErr := currentOwnerUserID()
+	if userErr == nil {
+		if err = UpsertImageUserState(userID, pid, isBookmarked, ""); err != nil {
+			return fmt.Errorf("failed to persist image user state for pid %d: %w", pid, err)
+		}
+	}
 	return nil
 }
 
 func UpdateImageCurrent(pid int, name string, authorId int, bookmarkCount int, isBookmarked bool, publishedAt int64, urls structs.ImageURLs) error {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return err
-	}
-	return UpdateImage(ownerUserID, pid, name, authorId, bookmarkCount, isBookmarked, publishedAt, urls)
+	return UpdateImage(pid, name, authorId, bookmarkCount, isBookmarked, publishedAt, urls)
 }
 
 func UpdateImageBookmarkState(ownerUserID int, pid int, isBookmarked bool) error {
-	_, err := db.Exec(`
-		UPDATE image
-		SET is_bookmarked = ?, updated_at = ?
-		WHERE owner_user_id = ? AND pid = ?
-	`, isBookmarked, time.Now().Unix(), ownerUserID, pid)
-	if err != nil {
-		return fmt.Errorf("failed to update bookmark state for pid %d: %w", pid, err)
-	}
-	return nil
+	return UpsertImageUserState(ownerUserID, pid, isBookmarked, "")
 }
 
 func UpdateImageBookmarkStateCurrent(pid int, isBookmarked bool) error {
@@ -89,15 +87,62 @@ func UpdateImageBookmarkStateCurrent(pid int, isBookmarked bool) error {
 	return UpdateImageBookmarkState(ownerUserID, pid, isBookmarked)
 }
 
+func UpsertImageUserState(ownerUserID int, pid int, isBookmarked bool, bookmarkID string) error {
+	nowUnix := time.Now().Unix()
+	_, err := db.Exec(`
+		INSERT INTO image_user_state(user_id, pid, is_bookmarked, bookmark_id, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, pid) DO UPDATE SET
+			is_bookmarked = excluded.is_bookmarked,
+			bookmark_id = CASE
+				WHEN excluded.bookmark_id <> '' THEN excluded.bookmark_id
+				WHEN excluded.is_bookmarked = 0 THEN ''
+				ELSE image_user_state.bookmark_id
+			END,
+			updated_at = excluded.updated_at
+	`, ownerUserID, pid, isBookmarked, strings.TrimSpace(bookmarkID), nowUnix)
+	if err != nil {
+		return fmt.Errorf("failed to upsert image user state for pid %d: %w", pid, err)
+	}
+	return nil
+}
+
+func UpsertImageUserStateCurrent(pid int, isBookmarked bool, bookmarkID string) error {
+	ownerUserID, err := currentOwnerUserID()
+	if err != nil {
+		return err
+	}
+	return UpsertImageUserState(ownerUserID, pid, isBookmarked, bookmarkID)
+}
+
+func GetImageBookmarkState(ownerUserID int, pid int) (bool, string, error) {
+	var isBookmarked bool
+	var bookmarkID string
+	err := db.QueryRow(`
+		SELECT COALESCE(is_bookmarked, 0), COALESCE(bookmark_id, '')
+		FROM image_user_state
+		WHERE user_id = ? AND pid = ?
+	`, ownerUserID, pid).Scan(&isBookmarked, &bookmarkID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, "", nil
+		}
+		return false, "", err
+	}
+	return isBookmarked, bookmarkID, nil
+}
+
 func GetImageById(ownerUserID int, pid int) (structs.Image, error) {
 	var image structs.Image
 	var err error
 	row := db.QueryRow(`
-       SELECT id, pid, author_id, name, bookmark_count, is_bookmarked,
-              COALESCE(CAST(published_at AS INTEGER), 0), COALESCE(CAST(updated_at AS INTEGER), 0),
-              url_original, url_mini, url_thumb, url_small, url_regular
-       FROM image
-       WHERE owner_user_id = ? AND pid = ?
+       SELECT i.id, i.pid, i.author_id, i.name, i.bookmark_count,
+              COALESCE(ius.is_bookmarked, 0) AS is_bookmarked,
+              COALESCE(CAST(i.published_at AS INTEGER), 0), COALESCE(CAST(i.updated_at AS INTEGER), 0),
+              i.url_original, i.url_mini, i.url_thumb, i.url_small, i.url_regular
+       FROM image i
+       LEFT JOIN image_user_state ius ON ius.user_id = ? AND ius.pid = i.pid
+       WHERE i.pid = ?
     `, ownerUserID, pid)
 
 	err = scanImageRow(row, &image)
@@ -105,15 +150,15 @@ func GetImageById(ownerUserID int, pid int) (structs.Image, error) {
 		return image, err
 	}
 
-	image.Author, err = GetAuthorById(ownerUserID, image.Author.ID)
+	image.Author, err = GetAuthorById(image.Author.ID)
 	if err != nil {
 		return image, fmt.Errorf("failed to get author %d for image %d: %w", image.Author.ID, pid, err)
 	}
-	image.Tags, err = GetTagsByPid(ownerUserID, pid)
+	image.Tags, err = GetTagsByPid(pid)
 	if err != nil {
 		return image, fmt.Errorf("failed to get tags for image %d: %w", pid, err)
 	}
-	image.Pages, err = GetPageByPid(ownerUserID, pid)
+	image.Pages, err = GetPageByPid(pid)
 	if err != nil {
 		return image, fmt.Errorf("failed to get pages for image %d: %w", pid, err)
 	}
@@ -129,17 +174,16 @@ func GetImageByIdCurrent(pid int) (structs.Image, error) {
 	return GetImageById(ownerUserID, pid)
 }
 
-func GetAuthorImageCounts(ownerUserID int) ([]structs.AuthorCount, error) {
+func GetAuthorImageCounts() ([]structs.AuthorCount, error) {
 	var authorImageCounts []structs.AuthorCount
 
 	rows, err := db.Query(`
         SELECT a.id, a.name, COUNT(i.id) AS image_count
         FROM author a
         INNER JOIN image i ON a.id = i.author_id
-        WHERE a.owner_user_id = ? AND i.owner_user_id = ?
         GROUP BY a.id, a.name
         ORDER BY image_count DESC
-    `, ownerUserID, ownerUserID)
+    `)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +206,7 @@ func GetAuthorImageCounts(ownerUserID int) ([]structs.AuthorCount, error) {
 }
 
 func GetAuthorImageCountsCurrent() ([]structs.AuthorCount, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetAuthorImageCounts(ownerUserID)
+	return GetAuthorImageCounts()
 }
 
 var allowedSortColumns = map[string]bool{
@@ -263,7 +303,7 @@ func SearchImages(
 		return nil, 0, err
 	}
 
-	if err := hydrateImageAssociations(ownerUserID, images); err != nil {
+	if err := hydrateImageAssociations(images); err != nil {
 		return nil, 0, err
 	}
 
@@ -309,7 +349,7 @@ func SearchImagesCurrent(
 	)
 }
 
-func hydrateImageAssociations(ownerUserID int, images []structs.Image) error {
+func hydrateImageAssociations(images []structs.Image) error {
 	if len(images) == 0 {
 		return nil
 	}
@@ -321,15 +361,15 @@ func hydrateImageAssociations(ownerUserID int, images []structs.Image) error {
 		pids = append(pids, image.PID)
 	}
 
-	authorsByID, err := GetAuthorsByIds(ownerUserID, authorIDs)
+	authorsByID, err := GetAuthorsByIds(authorIDs)
 	if err != nil {
 		return fmt.Errorf("failed to batch load authors during search: %w", err)
 	}
-	tagsByPid, err := GetTagsByPids(ownerUserID, pids)
+	tagsByPid, err := GetTagsByPids(pids)
 	if err != nil {
 		return fmt.Errorf("failed to batch load tags during search: %w", err)
 	}
-	pagesByPid, err := GetPagesByPids(ownerUserID, pids)
+	pagesByPid, err := GetPagesByPids(pids)
 	if err != nil {
 		return fmt.Errorf("failed to batch load pages during search: %w", err)
 	}
@@ -348,10 +388,10 @@ func hydrateImageAssociations(ownerUserID int, images []structs.Image) error {
 	return nil
 }
 
-func CheckPidExists(ownerUserID int, pid int) (bool, error) {
+func CheckPidExists(pid int) (bool, error) {
 	var exists bool
-	query := "SELECT EXISTS(SELECT 1 FROM image WHERE owner_user_id = ? AND pid=?)"
-	err := db.QueryRow(query, ownerUserID, pid).Scan(&exists)
+	query := "SELECT EXISTS(SELECT 1 FROM image WHERE pid=?)"
+	err := db.QueryRow(query, pid).Scan(&exists)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -362,11 +402,7 @@ func CheckPidExists(ownerUserID int, pid int) (bool, error) {
 }
 
 func CheckPidExistsCurrent(pid int) (bool, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return false, err
-	}
-	return CheckPidExists(ownerUserID, pid)
+	return CheckPidExists(pid)
 }
 
 func buildQuery(
@@ -392,7 +428,8 @@ func buildQuery(
 	hasTags := len(tags) > 0
 	effectivePublishedAt := "COALESCE(NULLIF(CAST(i.published_at AS INTEGER), 0), CAST(i.updated_at AS INTEGER), 0)"
 
-	sb.WriteString(`SELECT DISTINCT i.id, i.pid, i.author_id, i.name, i.bookmark_count, i.is_bookmarked,
+	sb.WriteString(`SELECT DISTINCT i.id, i.pid, i.author_id, i.name, i.bookmark_count,
+                       COALESCE(ius.is_bookmarked, 0) AS is_bookmarked,
                        COALESCE(CAST(i.published_at AS INTEGER), 0), COALESCE(CAST(i.updated_at AS INTEGER), 0),
                        i.url_original, i.url_mini, i.url_thumb, i.url_small, i.url_regular `)
 	sb.WriteString(" FROM image i ")
@@ -422,7 +459,7 @@ func buildQuery(
 	}
 
 	if hasTags {
-		sb.WriteString(` GROUP BY i.id, i.pid, i.author_id, i.name, i.bookmark_count, i.is_bookmarked, i.published_at, i.updated_at, i.url_original, i.url_mini, i.url_thumb, i.url_small, i.url_regular `)
+		sb.WriteString(` GROUP BY i.id, i.pid, i.author_id, i.name, i.bookmark_count, COALESCE(ius.is_bookmarked, 0), i.published_at, i.updated_at, i.url_original, i.url_mini, i.url_thumb, i.url_small, i.url_regular `)
 		sb.WriteString(" HAVING COUNT(DISTINCT t.id) = ? ")
 		args = append(args, len(tags))
 	}
@@ -524,13 +561,13 @@ func buildSearchFilters(
 	if authorName != "" || authorUID != "" {
 		joinClauses = append(joinClauses, " JOIN author a ON i.author_id = a.id ")
 	}
+	joinClauses = append(joinClauses, " LEFT JOIN image_user_state ius ON ius.user_id = ? AND ius.pid = i.pid ")
+	args = append(args, ownerUserID)
 	if hasTags {
 		joinClauses = append(joinClauses, " JOIN image_tag it ON i.pid = it.image_id ")
 		joinClauses = append(joinClauses, " JOIN tag t ON it.tag_id = t.id ")
 	}
 
-	whereConditions = append(whereConditions, "i.owner_user_id = ?")
-	args = append(args, ownerUserID)
 	whereConditions = append(whereConditions, "i.url_regular IS NOT NULL")
 
 	if pid != nil {
@@ -554,7 +591,7 @@ func buildSearchFilters(
 		args = append(args, *maxBookmarkCount)
 	}
 	if isBookmarked != nil {
-		whereConditions = append(whereConditions, "i.is_bookmarked = ?")
+		whereConditions = append(whereConditions, "COALESCE(ius.is_bookmarked, 0) = ?")
 		args = append(args, *isBookmarked)
 	}
 	if publishedAfter != nil {
@@ -621,8 +658,8 @@ func buildSortClause(sortBy string, sortOrder string, effectivePublishedAt strin
 	return dbSortClause
 }
 
-func GetAllPids(ownerUserID int) ([]int, error) {
-	rows, err := db.Query(`SELECT pid FROM image WHERE owner_user_id = ? ORDER BY pid`, ownerUserID)
+func GetAllPids() ([]int, error) {
+	rows, err := db.Query(`SELECT pid FROM image ORDER BY pid`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pids from image table: %w", err)
 	}
@@ -646,22 +683,18 @@ func GetAllPids(ownerUserID int) ([]int, error) {
 }
 
 func GetAllPidsCurrent() ([]int, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetAllPids(ownerUserID)
+	return GetAllPids()
 }
 
-func GetPidsByBookmarkRange(ownerUserID int, minBookmarks int, maxBookmarks int) ([]int, error) {
+func GetPidsByBookmarkRange(minBookmarks int, maxBookmarks int) ([]int, error) {
 	query := `
-        SELECT pid 
-        FROM image 
-        WHERE owner_user_id = ? AND bookmark_count >= ? AND bookmark_count <= ? 
+        SELECT pid
+        FROM image
+        WHERE bookmark_count >= ? AND bookmark_count <= ?
         ORDER BY pid
     `
 
-	rows, err := db.Query(query, ownerUserID, minBookmarks, maxBookmarks)
+	rows, err := db.Query(query, minBookmarks, maxBookmarks)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pids by bookmark range [%d, %d]: %w", minBookmarks, maxBookmarks, err)
 	}
@@ -683,11 +716,7 @@ func GetPidsByBookmarkRange(ownerUserID int, minBookmarks int, maxBookmarks int)
 }
 
 func GetPidsByBookmarkRangeCurrent(minBookmarks int, maxBookmarks int) ([]int, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetPidsByBookmarkRange(ownerUserID, minBookmarks, maxBookmarks)
+	return GetPidsByBookmarkRange(minBookmarks, maxBookmarks)
 }
 
 type imageScanner interface {

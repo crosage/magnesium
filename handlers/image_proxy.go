@@ -30,6 +30,11 @@ type proxiedImageMetadata struct {
 }
 
 func proxyPixivImage(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	rawURL := strings.TrimSpace(ctx.Query("url"))
 	if rawURL == "" {
 		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缺少图片地址", nil)
@@ -62,7 +67,7 @@ func proxyPixivImage(ctx *fiber.Ctx) error {
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("创建图片请求失败: %v", err), nil)
 	}
 
-	if err = setPixivHeaders(req, ""); err != nil {
+	if err = setPixivHeadersWithCookie(req, pixivCtx.Cookie, ""); err != nil {
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("设置图片请求头失败: %v", err), nil)
 	}
 	req.Header.Set("Referer", "https://www.pixiv.net/")

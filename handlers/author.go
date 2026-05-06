@@ -24,27 +24,20 @@ const (
 
 var authorSyncGuards sync.Map
 
-func getAuthorsWithCount(ctx *fiber.Ctx) error {
-	authors, err := database.GetAuthorImageCountsCurrent()
-	if err != nil {
-		log.Error().Msg(err.Error())
-		return sendCommonResponse(ctx, 500, err.Error(), nil)
-	}
-	return sendCommonResponse(ctx, 200, "成功", map[string]interface{}{
-		"tags":  authors,
-		"total": len(authors),
-	})
-}
-
 type RefreshAuthorAvatarsRequest struct {
 	UIDs  []string `json:"uids"`
 	Force bool     `json:"force"`
 }
 
 func refreshAuthorAvatars(ctx *fiber.Ctx) error {
+	pixivCtx, pixivErr := requireRequestPixivContext(ctx)
+	if pixivErr != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	var req RefreshAuthorAvatarsRequest
 	if err := ctx.BodyParser(&req); err != nil {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法解析请求体", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "cannot parse request body", nil)
 	}
 
 	seen := make(map[string]struct{})
@@ -70,11 +63,11 @@ func refreshAuthorAvatars(ctx *fiber.Ctx) error {
 			continue
 		}
 
-		avatarURL, err := fetchPixivUserAvatarFromPixiv(uid, defaultPixivProxy)
+		avatarURL, err := fetchPixivUserAvatarFromPixivWithCookie(uid, defaultPixivProxy, pixivCtx.Cookie)
 		if err != nil {
 			if isPixivAuthFailure(err) {
 				log.Warn().Err(err).Str("uid", uid).Msg("Pixiv authentication failed while refreshing author avatars")
-				return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 已失效或权限不足，请先更新 cookie", map[string]interface{}{
+				return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", map[string]interface{}{
 					"authors": updatedAuthors,
 					"total":   len(updatedAuthors),
 				})
@@ -98,28 +91,33 @@ func refreshAuthorAvatars(ctx *fiber.Ctx) error {
 		updatedAuthors = append(updatedAuthors, author)
 	}
 
-	return sendCommonResponse(ctx, 200, "成功", map[string]interface{}{
+	return sendCommonResponse(ctx, 200, "success", map[string]interface{}{
 		"authors": updatedAuthors,
 		"total":   len(updatedAuthors),
 	})
 }
 
 func getAuthorProfile(ctx *fiber.Ctx) error {
-	uid := ctx.Params("uid")
-	if uid == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缺少作者 UID", nil)
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
 	}
 
-	author, profile, recentIDs, recentWorks, syncSummary, err := buildAuthorProfile(uid)
+	uid := ctx.Params("uid")
+	if uid == "" {
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "missing author uid", nil)
+	}
+
+	author, profile, recentIDs, recentWorks, syncSummary, err := buildAuthorProfile(uid, pixivCtx.Cookie)
 	if err != nil {
 		log.Error().Err(err).Str("uid", uid).Msg("Failed to build author profile")
 		if strings.Contains(strings.ToLower(err.Error()), "cookie invalid or expired") {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 已失效，请先更新 cookie", nil)
+			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie is invalid or expired", nil)
 		}
-		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("获取作者页数据失败: %v", err), nil)
+		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("failed to build author profile: %v", err), nil)
 	}
 
-	return sendCommonResponse(ctx, fiber.StatusOK, "成功", map[string]interface{}{
+	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"author":              author,
 		"profile":             profile,
 		"pixiv_recent_ids":    recentIDs,
@@ -129,10 +127,10 @@ func getAuthorProfile(ctx *fiber.Ctx) error {
 	})
 }
 
-func buildAuthorProfile(uid string) (structs.Author, structs.AuthorProfileDetails, []string, []structs.FollowedAuthorWorkPreview, structs.AuthorSyncSummary, error) {
+func buildAuthorProfile(uid string, pixivCookie string) (structs.Author, structs.AuthorProfileDetails, []string, []structs.FollowedAuthorWorkPreview, structs.AuthorSyncSummary, error) {
 	author, authorErr := database.GetAuthorByUIDCurrent(uid)
 
-	userBody, profileAllBody, userErr, profileAllErr := fetchAuthorProfileBodies(uid)
+	userBody, profileAllBody, userErr, profileAllErr := fetchAuthorProfileBodies(uid, pixivCookie)
 
 	if authorErr != nil && userErr != nil {
 		if isPixivAuthFailure(userErr) {
@@ -153,7 +151,7 @@ func buildAuthorProfile(uid string) (structs.Author, structs.AuthorProfileDetail
 	recentWorks := buildAuthorRecentWorks(recentIDs, 12)
 	syncSummary := previewAuthorSyncSummary(recentIDs)
 	if syncSummary.Queued > 0 {
-		syncSummary.InProgress = triggerAuthorProfileSync(uid, recentIDs)
+		syncSummary.InProgress = triggerAuthorProfileSync(uid, recentIDs, pixivCookie)
 	} else {
 		syncSummary.InProgress = isAuthorProfileSyncRunning(uid)
 	}
@@ -224,7 +222,7 @@ func buildAuthorRecentWorks(workIDs []string, maxItems int) []structs.FollowedAu
 	return previews
 }
 
-func fetchAuthorProfileBodies(uid string) (map[string]interface{}, map[string]interface{}, error, error) {
+func fetchAuthorProfileBodies(uid string, pixivCookie string) (map[string]interface{}, map[string]interface{}, error, error) {
 	var (
 		userBody       map[string]interface{}
 		profileAllBody map[string]interface{}
@@ -236,11 +234,11 @@ func fetchAuthorProfileBodies(uid string) (map[string]interface{}, map[string]in
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		userBody, userErr = fetchPixivUserDetailFromPixiv(uid, defaultPixivProxy)
+		userBody, userErr = fetchPixivUserDetailFromPixiv(uid, defaultPixivProxy, pixivCookie)
 	}()
 	go func() {
 		defer wg.Done()
-		profileAllBody, profileAllErr = fetchPixivUserProfileAllFromPixiv(uid, defaultPixivProxy)
+		profileAllBody, profileAllErr = fetchPixivUserProfileAllFromPixiv(uid, defaultPixivProxy, pixivCookie)
 	}()
 	wg.Wait()
 
@@ -275,7 +273,7 @@ func previewAuthorSyncSummary(workIDs []string) structs.AuthorSyncSummary {
 	return summary
 }
 
-func triggerAuthorProfileSync(uid string, workIDs []string) bool {
+func triggerAuthorProfileSync(uid string, workIDs []string, pixivCookie string) bool {
 	if len(workIDs) == 0 {
 		return false
 	}
@@ -292,7 +290,7 @@ func triggerAuthorProfileSync(uid string, workIDs []string) bool {
 		defer finishTask()
 		defer state.Store(false)
 
-		summary := syncAuthorWorksIntoDB(workIDsCopy)
+		summary := syncAuthorWorksIntoDB(workIDsCopy, pixivCookie)
 		if summary.Failed > 0 {
 			recordRecentFailure()
 		}
@@ -409,7 +407,7 @@ func extractAuthorProfileDetails(userBody map[string]interface{}, profileAllBody
 	}
 }
 
-func syncAuthorWorksIntoDB(workIDs []string) structs.AuthorSyncSummary {
+func syncAuthorWorksIntoDB(workIDs []string, pixivCookie string) structs.AuthorSyncSummary {
 	summary := previewAuthorSyncSummary(workIDs)
 	for index, pid := range workIDs {
 		pidInt, err := strconv.Atoi(pid)
@@ -426,7 +424,7 @@ func syncAuthorWorksIntoDB(workIDs []string) structs.AuthorSyncSummary {
 			continue
 		}
 
-		if _, err = fetchPixivIllustDataFromPixiv(pid, defaultPixivProxy); err != nil {
+		if _, err = fetchPixivIllustDataFromPixivWithCookie(pid, defaultPixivProxy, pixivCookie); err != nil {
 			log.Warn().Err(err).Str("pid", pid).Msg("Failed to import author work")
 			summary.Failed++
 			continue
@@ -443,23 +441,23 @@ func syncAuthorWorksIntoDB(workIDs []string) structs.AuthorSyncSummary {
 	return summary
 }
 
-func fetchPixivUserDetailFromPixiv(userID string, proxyStr string) (map[string]interface{}, error) {
+func fetchPixivUserDetailFromPixiv(userID string, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	fullURL := fmt.Sprintf("https://www.pixiv.net/ajax/user/%s?full=1&lang=zh", userID)
-	return fetchPixivAjaxBody(fullURL, "https://www.pixiv.net/", proxyStr)
+	return fetchPixivAjaxBody(fullURL, "https://www.pixiv.net/", proxyStr, pixivCookie)
 }
 
-func fetchPixivUserProfileAllFromPixiv(userID string, proxyStr string) (map[string]interface{}, error) {
+func fetchPixivUserProfileAllFromPixiv(userID string, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	fullURL := fmt.Sprintf("https://www.pixiv.net/ajax/user/%s/profile/all?lang=zh", userID)
 	referer := fmt.Sprintf("https://www.pixiv.net/users/%s", userID)
-	return fetchPixivAjaxBody(fullURL, referer, proxyStr)
+	return fetchPixivAjaxBody(fullURL, referer, proxyStr, pixivCookie)
 }
 
-func fetchPixivAjaxBody(fullURL string, referer string, proxyStr string) (map[string]interface{}, error) {
+func fetchPixivAjaxBody(fullURL string, referer string, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	transport := &http.Transport{}
 	if proxyStr != "" {
 		proxyURL, err := url.Parse(proxyStr)
 		if err != nil {
-			return nil, fmt.Errorf("解析代理失败: %w", err)
+			return nil, fmt.Errorf("鐟欙絾鐎芥禒锝囨倞婢惰精瑙? %w", err)
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
@@ -471,17 +469,17 @@ func fetchPixivAjaxBody(fullURL string, referer string, proxyStr string) (map[st
 
 	req, err := http.NewRequest(http.MethodGet, fullURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
+		return nil, fmt.Errorf("閸掓稑缂撶拠閿嬬湴婢惰精瑙? %w", err)
 	}
-	if err = setPixivHeaders(req, ""); err != nil {
-		return nil, fmt.Errorf("设置请求头失败: %w", err)
+	if err = setPixivHeadersWithCookie(req, pixivCookie, ""); err != nil {
+		return nil, fmt.Errorf("鐠佸墽鐤嗙拠閿嬬湴婢舵潙銇戠拹? %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Referer", referer)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求 Pixiv 失败: %w", err)
+		return nil, fmt.Errorf("鐠囬攱鐪?Pixiv 婢惰精瑙? %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -490,22 +488,22 @@ func fetchPixivAjaxBody(fullURL string, referer string, proxyStr string) (map[st
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return nil, fmt.Errorf("%w: status code %d body %s", ErrPixivUnauthorized, resp.StatusCode, string(bodyBytes))
 		}
-		return nil, fmt.Errorf("Pixiv 接口返回异常 %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, fmt.Errorf("Pixiv 閹恒儱褰涙潻鏂挎礀瀵倸鐖?%d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("读取 Pixiv 响应失败: %w", err)
+		return nil, fmt.Errorf("鐠囪褰?Pixiv 閸濆秴绨叉径杈Е: %w", err)
 	}
 
 	var payload map[string]interface{}
 	if err = jsoniter.Unmarshal(bodyBytes, &payload); err != nil {
-		return nil, fmt.Errorf("解析 Pixiv 响应失败: %w", err)
+		return nil, fmt.Errorf("鐟欙絾鐎?Pixiv 閸濆秴绨叉径杈Е: %w", err)
 	}
 
 	body, ok := payload["body"].(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("Pixiv 响应缺少 body")
+		return nil, fmt.Errorf("Pixiv 閸濆秴绨茬紓鍝勭毌 body")
 	}
 	return body, nil
 }

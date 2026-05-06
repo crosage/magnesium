@@ -7,12 +7,12 @@ import (
 	"sort"
 )
 
-func GetOrCreateTagIdByName(ownerUserID int, name string) (int, error) {
+func GetOrCreateTagIdByName(name string) (int, error) {
 	var id int
-	err := db.QueryRow("SELECT id FROM tag WHERE owner_user_id = ? AND name = ?", ownerUserID, name).Scan(&id)
+	err := db.QueryRow("SELECT id FROM tag WHERE name = ?", name).Scan(&id)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			result, err := db.Exec("INSERT INTO tag (owner_user_id, name) VALUES (?, ?)", ownerUserID, name)
+			result, err := db.Exec("INSERT INTO tag (name) VALUES (?)", name)
 			if err != nil {
 				return 0, err
 			}
@@ -30,21 +30,16 @@ func GetOrCreateTagIdByName(ownerUserID int, name string) (int, error) {
 }
 
 func GetOrCreateTagIdByNameCurrent(name string) (int, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return 0, err
-	}
-	return GetOrCreateTagIdByName(ownerUserID, name)
+	return GetOrCreateTagIdByName(name)
 }
 
-func GetTags(ownerUserID int, page int, size int) ([]structs.Tag, error) {
+func GetTags(page int, size int) ([]structs.Tag, error) {
 	offset := (page - 1) * size
 	rows, err := db.Query(`
-		SELECT id, name, translate_name 
-		FROM tag 
-		WHERE owner_user_id = ?
-		ORDER BY id 
-		LIMIT ? OFFSET ?`, ownerUserID, size, offset)
+		SELECT id, name, translate_name
+		FROM tag
+		ORDER BY id
+		LIMIT ? OFFSET ?`, size, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -63,23 +58,17 @@ func GetTags(ownerUserID int, page int, size int) ([]structs.Tag, error) {
 }
 
 func GetTagsCurrent(page int, size int) ([]structs.Tag, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetTags(ownerUserID, page, size)
+	return GetTags(page, size)
 }
 
-func GetTagCounts(ownerUserID int) ([]structs.TagCount, error) {
-
+func GetTagCounts() ([]structs.TagCount, error) {
 	query := `
         SELECT tag.id,tag.name, COUNT(image_tag.tag_id) as count
         FROM tag
         INNER JOIN image_tag ON tag.id = image_tag.tag_id
-        WHERE tag.owner_user_id = ? AND image_tag.owner_user_id = ?
         GROUP BY tag.name;
     `
-	rows, err := db.Query(query, ownerUserID, ownerUserID)
+	rows, err := db.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -105,15 +94,11 @@ func GetTagCounts(ownerUserID int) ([]structs.TagCount, error) {
 }
 
 func GetTagCountsCurrent() ([]structs.TagCount, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetTagCounts(ownerUserID)
+	return GetTagCounts()
 }
 
-func DeleteImageTags(ownerUserID int, pid int) error {
-	_, err := db.Exec(`DELETE FROM image_tag WHERE owner_user_id = ? AND image_id = ?`, ownerUserID, pid)
+func DeleteImageTags(pid int) error {
+	_, err := db.Exec(`DELETE FROM image_tag WHERE image_id = ?`, pid)
 	if err != nil {
 		return fmt.Errorf("failed to delete tags for pid %d: %w", pid, err)
 	}
@@ -121,9 +106,5 @@ func DeleteImageTags(ownerUserID int, pid int) error {
 }
 
 func DeleteImageTagsCurrent(pid int) error {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return err
-	}
-	return DeleteImageTags(ownerUserID, pid)
+	return DeleteImageTags(pid)
 }

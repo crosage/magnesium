@@ -17,6 +17,11 @@ import (
 )
 
 func getPixivBookmarksHandler(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	page, err := strconv.Atoi(ctx.Query("page", ctx.Query("p", "1")))
 	if err != nil || page <= 0 {
 		page = 1
@@ -30,14 +35,13 @@ func getPixivBookmarksHandler(ctx *fiber.Ctx) error {
 
 	userID := strings.TrimSpace(ctx.Query("user_id", ctx.Query("id", "")))
 	if userID == "" {
-		currentUserID, err := getCurrentPixivUserID()
-		if err != nil {
+		if pixivCtx.PixivUserID == "" {
 			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie unavailable", nil)
 		}
-		userID = currentUserID
+		userID = pixivCtx.PixivUserID
 	}
 
-	images, err := fetchPixivBookmarksFromPixiv(userID, page, rest, mode, "zh")
+	images, err := fetchPixivBookmarksFromPixiv(userID, page, rest, mode, "zh", pixivCtx.Cookie)
 	if err != nil {
 		if isPixivAuthFailure(err) {
 			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie invalid or permission denied", nil)
@@ -49,7 +53,7 @@ func getPixivBookmarksHandler(ctx *fiber.Ctx) error {
 	for _, image := range images {
 		importIDs = append(importIDs, strconv.Itoa(image.PID))
 	}
-	triggerBackgroundIllustImports(importIDs, "bookmarks")
+	triggerBackgroundIllustImportsWithCookie(importIDs, "bookmarks", pixivCtx.Cookie)
 
 	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"images":   images,
@@ -69,8 +73,8 @@ func normalizePixivBookmarkRest(rest string) string {
 	return "hide"
 }
 
-func fetchPixivBookmarksFromPixiv(userID string, page int, rest string, mode string, lang string) ([]structs.RecommendationImage, error) {
-	payload, err := fetchPixivBookmarksPayload(userID, page, rest, mode, lang)
+func fetchPixivBookmarksFromPixiv(userID string, page int, rest string, mode string, lang string, pixivCookie string) ([]structs.RecommendationImage, error) {
+	payload, err := fetchPixivBookmarksPayload(userID, page, rest, mode, lang, pixivCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +83,7 @@ func fetchPixivBookmarksFromPixiv(userID string, page int, rest string, mode str
 	detailMaps := extractIllustMapsFromValue(body)
 	if len(detailMaps) == 0 {
 		ids := extractIllustIDsFromValue(body)
-		detailMaps, err = fetchIllustDetailsManyFromPixiv(ids, lang, userID)
+		detailMaps, err = fetchIllustDetailsManyFromPixiv(ids, lang, userID, pixivCookie)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +138,7 @@ func enrichBookmarkRecommendationFromLocalImage(image structs.RecommendationImag
 	return image
 }
 
-func fetchPixivBookmarksPayload(userID string, page int, rest string, mode string, lang string) (map[string]interface{}, error) {
+func fetchPixivBookmarksPayload(userID string, page int, rest string, mode string, lang string, pixivCookie string) (map[string]interface{}, error) {
 	baseURL := "https://www.pixiv.net/touch/ajax/user/bookmarks"
 	params := url.Values{}
 	params.Add("id", userID)
@@ -163,7 +167,7 @@ func fetchPixivBookmarksPayload(userID string, page int, rest string, mode strin
 	if err != nil {
 		return nil, fmt.Errorf("%w: create bookmarks request: %w", ErrInternalSetupFailed, err)
 	}
-	if err = setPixivHeaders(req, userID); err != nil {
+	if err = setPixivHeadersWithCookie(req, pixivCookie, userID); err != nil {
 		return nil, fmt.Errorf("%w: set bookmarks headers: %w", ErrInternalSetupFailed, err)
 	}
 	req.Header.Set("Accept", "application/json")

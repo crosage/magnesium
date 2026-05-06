@@ -95,6 +95,33 @@ func switchActiveUser(ctx *fiber.Ctx) error {
 	})
 }
 
+func logoutCurrentUser(ctx *fiber.Ctx) error {
+	userCtx, err := requireRequestUser(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法确定当前用户", nil)
+	}
+
+	if err = database.UpdatePixivCookieByUserID(userCtx.User.ID, ""); err != nil {
+		log.Error().Err(err).Int("user_id", userCtx.User.ID).Msg("Failed to clear current user Pixiv cookie")
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "退出登录失败", nil)
+	}
+	if err = database.UpdateAppUserPixivUserID(userCtx.User.ID, ""); err != nil {
+		log.Error().Err(err).Int("user_id", userCtx.User.ID).Msg("Failed to clear current user Pixiv user id")
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "退出登录失败", nil)
+	}
+
+	activeUser, err := database.GetAppUserByID(userCtx.User.ID)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "读取当前用户失败", nil)
+	}
+	users, _ := database.ListAppUsers()
+	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
+		"users":          users,
+		"active_user":    activeUser,
+		"active_user_id": activeUser.ID,
+	})
+}
+
 func updateCurrentUserPixivCookie(ctx *fiber.Ctx) error {
 	userCtx, err := requireRequestUser(ctx)
 	if err != nil {
@@ -172,6 +199,27 @@ func loginWithPixivSession(ctx *fiber.Ctx) error {
 			return sendCommonResponse(ctx, fiber.StatusInternalServerError, err.Error(), nil)
 		}
 		activeUser, _ := database.GetAppUserByID(existingUser.ID)
+		users, _ := database.ListAppUsers()
+		return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
+			"users":          users,
+			"active_user":    activeUser,
+			"active_user_id": activeUser.ID,
+			"is_new_user":    false,
+		})
+	}
+
+	namedUser, nameLookupErr := database.GetAppUserByName(appUserName)
+	if nameLookupErr == nil && strings.TrimSpace(namedUser.PixivUserID) == "" {
+		if err = database.UpdateAppUserPixivUserID(namedUser.ID, pixivUserID); err != nil {
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, err.Error(), nil)
+		}
+		if err = database.UpdatePixivCookieByUserID(namedUser.ID, cookie); err != nil {
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, err.Error(), nil)
+		}
+		if err = database.SetActiveAppUser(namedUser.ID); err != nil {
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, err.Error(), nil)
+		}
+		activeUser, _ := database.GetAppUserByID(namedUser.ID)
 		users, _ := database.ListAppUsers()
 		return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 			"users":          users,

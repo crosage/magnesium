@@ -106,6 +106,20 @@ func GetAppUserByPixivUserID(pixivUserID string) (structs.AppUser, error) {
 	return user, nil
 }
 
+func GetAppUserByName(name string) (structs.AppUser, error) {
+	var user structs.AppUser
+	row := db.QueryRow(`
+		SELECT id, name, COALESCE(pixiv_user_id, ''), COALESCE(is_active, 0), COALESCE(created_at, 0), COALESCE(updated_at, 0)
+		FROM app_user
+		WHERE name = ?
+		LIMIT 1
+	`, strings.TrimSpace(name))
+	if err := scanAppUserRow(row, &user); err != nil {
+		return user, err
+	}
+	return user, nil
+}
+
 func CreateAppUser(name string, pixivUserID string, setActive bool) (structs.AppUser, error) {
 	trimmedName := strings.TrimSpace(name)
 	if trimmedName == "" {
@@ -221,19 +235,19 @@ func SetUserConfiguration(userID int, key string, value string) error {
 }
 
 func BackfillOwnedData(defaultUserID int) error {
-	statements := []string{
-		`UPDATE author SET owner_user_id = ? WHERE COALESCE(owner_user_id, 0) = 0`,
-		`UPDATE tag SET owner_user_id = ? WHERE COALESCE(owner_user_id, 0) = 0`,
-		`UPDATE image SET owner_user_id = ? WHERE COALESCE(owner_user_id, 0) = 0`,
-		`UPDATE page SET owner_user_id = ? WHERE COALESCE(owner_user_id, 0) = 0`,
-		`UPDATE image_tag SET owner_user_id = ? WHERE COALESCE(owner_user_id, 0) = 0`,
-	}
-	for _, statement := range statements {
-		if _, err := db.Exec(statement, defaultUserID); err != nil {
-			return err
-		}
-	}
+	_ = defaultUserID
 	return nil
+}
+
+func BackfillImageUserStates(defaultUserID int) error {
+	_, err := db.Exec(`
+		INSERT INTO image_user_state(user_id, pid, is_bookmarked, updated_at)
+		SELECT ?, pid, 1, COALESCE(CAST(updated_at AS INTEGER), 0)
+		FROM image
+		WHERE COALESCE(is_bookmarked, 0) = 1
+		ON CONFLICT(user_id, pid) DO NOTHING
+	`, defaultUserID)
+	return err
 }
 
 func MigrateLegacyPixivCookie(defaultUserID int) error {

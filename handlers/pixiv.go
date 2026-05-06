@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -121,13 +120,34 @@ func validatePixivSession(cookie string) (string, string, error) {
 		return "", "", fmt.Errorf("failed to extract Pixiv user id from session")
 	}
 
-	req, err := http.NewRequest(http.MethodGet, "https://www.pixiv.net/", nil)
-	if err != nil {
+	displayName := extractPixivDisplayNameFromCookie(normalized)
+	if _, err := fetchFollowLatestIllustsValidation(userID, normalized); err != nil {
 		return "", "", err
 	}
-	req.Header.Set("Cookie", normalized)
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Safari/537.36")
-	req.Header.Set("Referer", "https://www.pixiv.net/")
+
+	return userID, displayName, nil
+}
+
+func fetchFollowLatestIllustsValidation(userID string, pixivCookie string) (map[string]interface{}, error) {
+	baseURL := "https://www.pixiv.net/touch/ajax/follow/latest"
+	params := url.Values{}
+	params.Add("type", "illusts")
+	params.Add("p", "1")
+	params.Add("include_meta", "1")
+	params.Add("lang", "zh")
+	fullURL := baseURL + "?" + params.Encode()
+
+	req, err := http.NewRequest(http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = setPixivHeadersWithCookie(req, pixivCookie, userID); err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Mobile Safari/537.36 Edg/146.0.0.0")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Referer", "https://www.pixiv.net/bookmark_new_illust.php")
+	req.Header.Set("x-user-id", userID)
 
 	client := &http.Client{
 		Transport: buildPixivTransport(defaultPixivProxy),
@@ -135,32 +155,57 @@ func validatePixivSession(cookie string) (string, string, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 32768))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if readErr != nil {
-		return "", "", readErr
+		return nil, readErr
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return "", "", ErrPixivUnauthorized
+		return nil, ErrPixivUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("unexpected Pixiv status: %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected Pixiv status: %d body %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	bodyText := strings.ToLower(string(bodyBytes))
-	if strings.Contains(bodyText, "login") && strings.Contains(bodyText, "pixiv") {
-		return "", "", ErrPixivUnauthorized
+	var payload map[string]interface{}
+	if err = jsoniter.Unmarshal(bodyBytes, &payload); err != nil {
+		return nil, fmt.Errorf("failed to parse Pixiv validation response: %w", err)
 	}
 
-	displayName := extractPixivDisplayNameFromCookie(normalized)
-	return userID, displayName, nil
+	if errorFlag, ok := payload["error"].(bool); ok && errorFlag {
+		message, _ := payload["message"].(string)
+		if message == "" {
+			message = "pixiv validation returned error=true"
+		}
+		return nil, fmt.Errorf("%w: %s", ErrPixivUnauthorized, message)
+	}
+
+	bodyMap, ok := payload["body"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("pixiv validation missing body")
+	}
+
+	if _, ok := bodyMap["illusts"]; !ok {
+		return nil, fmt.Errorf("pixiv validation missing illusts")
+	}
+
+	return payload, nil
 }
 
 func triggerBackgroundIllustImports(pids []string, source string) {
+	pixivCookie, err := database.GetPixivCookie()
+	if err != nil {
+		log.Warn().Err(err).Str("source", source).Msg("Failed to load Pixiv cookie for background imports")
+		return
+	}
+	triggerBackgroundIllustImportsWithCookie(pids, source, pixivCookie)
+}
+
+func triggerBackgroundIllustImportsWithCookie(pids []string, source string, pixivCookie string) {
 	for _, pid := range pids {
 		pid = strings.TrimSpace(pid)
 		if pid == "" {
@@ -195,7 +240,7 @@ func triggerBackgroundIllustImports(pids []string, source string) {
 			defer func() { <-illustImportSemaphore }()
 			time.Sleep(time.Duration(getEnvInt("PIXIV_HELPER_IMPORT_DELAY_MS", 450)) * time.Millisecond)
 
-			if _, err := fetchPixivIllustDataFromPixiv(importPID, defaultPixivProxy); err != nil {
+			if _, err := fetchPixivIllustDataFromPixivWithCookie(importPID, defaultPixivProxy, pixivCookie); err != nil {
 				recordRecentFailure()
 				log.Warn().Err(err).Str("pid", importPID).Str("source", importSource).Msg("Background illust import failed")
 				return
@@ -206,27 +251,10 @@ func triggerBackgroundIllustImports(pids []string, source string) {
 	}
 }
 
-func getPixivUser(ctx *fiber.Ctx) error {
-	userCtx, err := requireRequestUser(ctx)
-	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法确定当前用户", nil)
-	}
-
-	cookie, err := database.GetPixivCookieByUserID(userCtx.User.ID)
-	if err != nil {
-		log.Error().Msg(err.Error())
-		return sendCommonResponse(ctx, 500, err.Error(), nil)
-	}
-	username := extractPixivUserIDFromCookie(cookie)
-	return sendCommonResponse(ctx, 200, "success", map[string]interface{}{
-		"username": username,
-	})
-}
-
 func getPixivCookie(ctx *fiber.Ctx) error {
 	userCtx, err := requireRequestUser(ctx)
 	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "无法确定当前用户", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "unable to resolve current user", nil)
 	}
 
 	cookie, err := database.GetPixivCookieByUserID(userCtx.User.ID)
@@ -250,7 +278,7 @@ func updatePixivCookie(ctx *fiber.Ctx) error {
 	}
 	cookie := strings.TrimSpace(req.Cookie)
 	if cookie == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "cookie 娑撳秷鍏樻稉铏光敄", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "cookie is required", nil)
 	}
 	if !strings.Contains(cookie, "=") {
 		cookie = "PHPSESSID=" + cookie
@@ -259,7 +287,7 @@ func updatePixivCookie(ctx *fiber.Ctx) error {
 	if err != nil {
 		return sendCommonResponse(ctx, 500, err.Error(), nil)
 	}
-	return sendCommonResponse(ctx, 200, "閹存劕濮涚拋鍓х枂cookie", nil)
+	return sendCommonResponse(ctx, 200, "闂備胶鎳撻悺銊╁礉閺囩喐鍙忔繛鎴炵婵ジ鏌涢幘妤€鎳忛悗鐠玱okie", nil)
 
 }
 
@@ -267,6 +295,17 @@ func setPixivHeaders(req *http.Request, pid string) error {
 	pixivCookie, err := database.GetPixivCookie()
 	if err != nil {
 		return err
+	}
+	return setPixivHeadersWithCookie(req, pixivCookie, pid)
+}
+
+func setPixivHeadersWithCookie(req *http.Request, pixivCookie string, pid string) error {
+	pixivCookie = strings.TrimSpace(pixivCookie)
+	if pixivCookie == "" {
+		return fmt.Errorf("pixiv session unavailable")
+	}
+	if !strings.Contains(pixivCookie, "=") {
+		pixivCookie = "PHPSESSID=" + pixivCookie
 	}
 	userAgent := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Safari/537.36"
 	pixivBaseURL := "https://www.pixiv.net"
@@ -282,16 +321,24 @@ func setPixivHeaders(req *http.Request, pid string) error {
 var ErrPixivNotFound = errors.New("pixiv resource not found")
 
 func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]interface{}, error) {
+	pixivCookie, err := database.GetPixivCookie()
+	if err != nil {
+		return nil, err
+	}
+	return fetchPixivIllustDataFromPixivWithCookie(pid, proxyStr, pixivCookie)
+}
+
+func fetchPixivIllustDataFromPixivWithCookie(pid string, proxyStr string, pixivCookie string) (map[string]interface{}, error) {
 	log.Debug().Str("pid", pid).Str("proxy", proxyStr).Msg("fetching Pixiv illust data")
 	transport := &http.Transport{}
 	if proxyStr != "" {
 		proxyURL, err := url.Parse(proxyStr)
 		if err != nil {
-			log.Error().Err(err).Str("proxy_url", proxyStr).Msg("閺冪姵纭剁憴锝嗙€芥禒锝囨倞 URL")
-			return nil, fmt.Errorf("娴狅絿鎮婇柊宥囩枂闁挎瑨顕? %w", err)
+			log.Error().Err(err).Str("proxy_url", proxyStr).Msg("闂備礁鎼崯鐗堟叏閻㈠灚鍏滈柛鎾茬劍閸犲棝鏌ㄥ┑鍡橆棤闁逞屽墲婵倗绮嬮幒妤佹櫜闁搞儯鍔岄埀?URL")
+			return nil, fmt.Errorf("濠电偛顕刊瀵稿緤閸ф绠栧┑鐘叉处閻撯偓閻庡箍鍎卞ú銊╁几閸岀偞鈷戦柟绋挎捣閹冲棙銇? %w", err)
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
-		log.Debug().Str("proxy", proxyStr).Msg("娴ｈ法鏁ゆ禒锝囨倞")
+		log.Debug().Str("proxy", proxyStr).Msg("using proxy")
 	} else {
 		log.Debug().Msg("not using proxy")
 	}
@@ -302,17 +349,17 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 	pixivURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s", pid)
 	req, err := http.NewRequest("GET", pixivURL, nil)
 	if err != nil {
-		log.Error().Err(err).Str("pid", pid).Str("url", pixivURL).Msg("閺嬪嫬缂?Pixiv 鐠囬攱鐪版径杈Е")
-		return nil, fmt.Errorf("閺嬪嫬缂撶拠閿嬬湴婢惰精瑙? %w", err)
+		log.Error().Err(err).Str("pid", pid).Str("url", pixivURL).Msg("failed to create Pixiv request")
+		return nil, fmt.Errorf("闂備礁鎼鍛偓姘煎墰缁辨捇骞橀懜闈涚彴闂備礁鐏濋鍥э耿閺夋埈鐔嗛柟顖涘缁ㄥ潡鎮? %w", err)
 	}
-	err = setPixivHeaders(req, pid)
+	err = setPixivHeadersWithCookie(req, pixivCookie, pid)
 	if err != nil {
-		return nil, fmt.Errorf("鐠佸墽鐤嗙拠閿嬬湴婢舵潙銇戠拹? %w", err)
+		return nil, fmt.Errorf("闂佽崵濮崇粈浣规櫠娴犲鍋柛鈩冪懄鐎氭岸姊洪崹顕呭剳婵犫偓閺夋埈鐔嗛柤绋跨仛缂嶆垿鏌曢崶銊ョ仼闁? %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Error().Err(err).Str("pid", pid).Str("url", pixivURL).Msg("failed to request Pixiv API")
-		return nil, fmt.Errorf("鐠囬攱鐪?Pixiv API 婢惰精瑙? %w", err)
+		return nil, fmt.Errorf("闂佽崵濮村ú顓㈠绩闁秵鍎?Pixiv API 濠电姰鍨洪崕鑲╁垝閸撗勫枂? %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -330,19 +377,19 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return nil, fmt.Errorf("%w: status code %d body %s", ErrPixivUnauthorized, resp.StatusCode, string(bodyBytes))
 		}
-		return nil, fmt.Errorf("Pixiv API 鏉╂柨娲栭柨娆掝嚖閻樿埖鈧? %d", resp.StatusCode)
+		return nil, fmt.Errorf("Pixiv API 闂佸搫顦弲婊堝蓟閵娿儍娲冀椤撶喓鍙嗗┑鐐叉鐢晠宕甸弽顓熺厽婵☆垰鐏濋悡鎰版煃? %d", resp.StatusCode)
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		log.Error().Err(err).Str("pid", pid).Msg("failed to read Pixiv response body")
-		return nil, fmt.Errorf("鐠囪褰?Pixiv 閸濆秴绨叉径杈Е: %w", err)
+		return nil, fmt.Errorf("闂佽崵濮村ú鈺咁敋瑜戦妵?Pixiv 闂備礁鎲＄换鍌滅矓鐎垫瓕濮抽柛娆忣槸缁剁偤寮堕崼顐函鐞? %w", err)
 	}
 	var pixivData map[string]interface{}
 	err = jsoniter.Unmarshal(bodyBytes, &pixivData)
 	if err != nil {
-		log.Error().Err(err).Str("pid", pid).Str("body", string(bodyBytes)).Msg("鐟欙絾鐎?Pixiv 鏉╂柨娲栭惃?JSON 閺佺増宓佹径杈Е")
-		return nil, fmt.Errorf("鐟欙絾鐎?Pixiv 閸濆秴绨查弫鐗堝祦婢惰精瑙? %w", err)
+		log.Error().Err(err).Str("pid", pid).Str("body", string(bodyBytes)).Msg("闂佽崵鍠愰悷杈╁緤妤ｅ啯鍊?Pixiv 闂佸搫顦弲婊堝蓟閵娿儍娲冀椤撶喎鍓?JSON 闂備浇妗ㄩ懗鑸垫櫠濡も偓閻ｅ灚鎷呴悷鎵獮闁哄鐗滈崑澶庮杺")
+		return nil, fmt.Errorf("闂佽崵鍠愰悷杈╁緤妤ｅ啯鍊?Pixiv 闂備礁鎲＄换鍌滅矓鐎垫瓕濮抽柡灞诲劚閺嬩線鏌ｅΔ鈧悧鍡欑矈閿曗偓椤潡骞嗛幍顔剧勘闁? %w", err)
 	}
 	bodyInterface, ok := pixivData["body"]
 	if !ok {
@@ -351,12 +398,12 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 	}
 	if bodyInterface == nil {
 		log.Warn().Msg("Value for key 'body' is nil")
-		return nil, fmt.Errorf("鐎涙顔?'body' 閻ㄥ嫬鈧棿璐?nil")
+		return nil, fmt.Errorf("闂佽瀛╃粙鎺椼€冮崱娑辨晩?'body' 闂備焦鐪归崝宀€鈧凹鍓熼崺鈧い鎺戝閿涚喖鎮?nil")
 	}
 	pixivIllustData, ok := bodyInterface.(map[string]interface{})
 	if !ok {
 		log.Error().Interface("value", bodyInterface).Msg("Value for key 'body' is not a map[string]interface{}")
-		return nil, fmt.Errorf("鐎涙顔?'body' 閻ㄥ嫬鈧棿绗夐弰顖烆暕閺堢喓娈?map 缂佹挻鐎?(鐎圭偤妾猾璇茬€? %T)", bodyInterface)
+		return nil, fmt.Errorf("闂佽瀛╃粙鎺椼€冮崱娑辨晩?'body' 闂備焦鐪归崝宀€鈧凹鍓熼崺鈧い鎺戝閿涚喓绱掑Δ鈧ˇ闈涱嚕娴兼惌鏁嶉柣鎴濇濞堛劑姊洪崫鍕ⅱ闁哥姵鎸搁埢?map 缂傚倸鍊烽悞锕傚箰婵犳碍鍊?(闂佽楠稿﹢閬嶅磻閵堝拋鐎舵い鏍ㄧ矌鐏忕敻鎮归崶顏勭毢闁? %T)", bodyInterface)
 	}
 	log.Debug().Msg("Successfully extracted illust data from 'body' field.")
 	pidstr, err := strconv.Atoi(pid)
@@ -369,6 +416,7 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 	urls := getUrlsFromPixivIllust(pixivIllustData)
 	bookmarkCount := getBookmarkCountFromPixivIllust(pixivIllustData)
 	isBookmarked := getBookmarkFromPixivIllust(pixivIllustData)
+	bookmarkID := getBookmarkIDFromPixivIllust(pixivIllustData)
 	publishedAt := getPublishedAtFromPixivIllust(pixivIllustData)
 	pageCount := getPageCountFromPixivIllust(pixivIllustData)
 	authorInfo := structs.Author{
@@ -382,7 +430,7 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 		return nil, fmt.Errorf("error getting or creating author for pid %s: %w", pid, err)
 	}
 	if author.UID != "" && author.AvatarNeedsFresh {
-		avatarURL, avatarErr := fetchPixivUserAvatarFromPixiv(author.UID, proxyStr)
+		avatarURL, avatarErr := fetchPixivUserAvatarFromPixivWithCookie(author.UID, proxyStr, pixivCookie)
 		if avatarErr != nil {
 			log.Warn().Err(avatarErr).Str("uid", author.UID).Msg("Failed to refresh author avatar")
 		} else if avatarURL != "" {
@@ -410,6 +458,9 @@ func fetchPixivIllustDataFromPixiv(pid string, proxyStr string) (map[string]inte
 		if err != nil {
 			return nil, fmt.Errorf("error creating image record for pid %s: %w", pid, err)
 		}
+	}
+	if err = database.UpsertImageUserStateCurrent(pidstr, isBookmarked, bookmarkID); err != nil {
+		return nil, fmt.Errorf("error updating image user state for pid %s: %w", pid, err)
 	}
 
 	tags := getTagsFromPixivIllust(pixivIllustData)
@@ -500,6 +551,19 @@ func getBookmarkFromPixivIllust(result map[string]interface{}) bool {
 	return isBookmarked
 }
 
+func getBookmarkIDFromPixivIllust(result map[string]interface{}) string {
+	bookmarkDataValue, ok := result["bookmarkData"]
+	if ok && bookmarkDataValue != nil {
+		if bookmarkData, isMap := bookmarkDataValue.(map[string]interface{}); isMap {
+			return firstString(bookmarkData["id"], bookmarkData["bookmarkId"], bookmarkData["bookmark_id"])
+		}
+		if bookmarkData, isString := bookmarkDataValue.(string); isString {
+			return bookmarkData
+		}
+	}
+	return firstString(result["bookmark_id"], result["bookmarkId"])
+}
+
 func getPublishedAtFromPixivIllust(result map[string]interface{}) int64 {
 	raw := firstString(
 		result["createDate"],
@@ -535,40 +599,16 @@ func getPageCountFromPixivIllust(result map[string]interface{}) int {
 	return pageCount
 }
 
-func getImageByPid(ctx *fiber.Ctx) error {
-	pidStr := ctx.Params("pid")
-	log.Info().Str("pid", pidStr).Msg("received getImageByPid request")
-	proxyStr := "http://localhost:7890"
-	pixivData, err := fetchPixivIllustDataFromPixiv(pidStr, proxyStr)
-	if err != nil {
-		log.Warn().Err(err).Str("pid", pidStr).Msg("閼惧嘲褰?Pixiv 閺佺増宓佹径杈Е")
-		if errors.Is(err, ErrPixivNotFound) {
-			return sendCommonResponse(ctx, fiber.StatusNotFound, "Pixiv resource not found", nil)
-		}
-		var statusCode int
-		if _, scanErr := fmt.Sscanf(err.Error(), "Pixiv API 鏉╂柨娲栭柨娆掝嚖閻樿埖鈧? %d", &statusCode); scanErr == nil {
-			return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("Pixiv API 鏉╂柨娲栭柨娆掝嚖: %d", statusCode), nil)
-		}
-		if err.Error() == "internal authentication unavailable" {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "internal authentication error", nil)
-		}
-		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("婢跺嫮鎮婄拠閿嬬湴閺冭泛褰傞悽鐔兼晩鐠? %s", err.Error()), nil)
-	}
-
-	log.Info().Str("pid", pidStr).Msg("successfully fetched Pixiv data")
-	return sendCommonResponse(ctx, http.StatusOK, "success", pixivData)
-}
-
 func getNormalizedImageByPid(ctx *fiber.Ctx) error {
 	pidStr := ctx.Params("pid")
 	pid, err := strconv.Atoi(pidStr)
 	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "閺冪姵鏅ラ惃?PID", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "闂備礁鎼崯鐗堟叏閻㈢鐤鹃柕澶嗘櫆閸?PID", nil)
 	}
 
 	existsLocally, existsErr := database.CheckPidExistsCurrent(pid)
 	if existsErr != nil {
-		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("濡偓閺屻儰缍旈崫浣规Ц閸氾箑鐡ㄩ崷銊ャ亼鐠? %v", existsErr), nil)
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, fmt.Sprintf("婵犵妲呴崑鈧柛瀣崌閺岋紕浠︾拠鎻掑缂傚倸绉靛Λ鍐ㄧ暦椤愶絾濯撮悷娆忓珔閿曞倹鐓曟慨妯哄⒔閻ｉ亶鏌ｆ幊閸旀垵鐣烽悜钘壩╅柕澶涚导閺夘參鏌? %v", existsErr), nil)
 	}
 
 	_, fetchErr := fetchPixivIllustDataFromPixiv(pidStr, defaultPixivProxy)
@@ -578,16 +618,16 @@ func getNormalizedImageByPid(ctx *fiber.Ctx) error {
 				return sendCommonResponse(ctx, fiber.StatusNotFound, "Pixiv artwork not found", nil)
 			}
 			if isPixivAuthFailure(fetchErr) {
-				return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
+				return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 闁诲海鎳撻幉陇銇愰崘顔嘉﹂柟杈剧畱閺嬩線鏌涢銈呮瀻闁诲繑顨婇弻鈩冨緞婵犲倹娈诲┑鈥冲⒔閸庛倗绮欐径濠庡悑闁割偅绻傞弸娆撴⒑閹稿海鈽夐柣顓濈窔椤㈡岸顢楅崟顐ゎ槯闂佸壊鍋嗛崰鎰棯椤栫偞鐓?cookie", nil)
 			}
-			return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("閼惧嘲褰?Pixiv 娴ｆ粌鎼х拠锔藉剰婢惰精瑙? %v", fetchErr), nil)
+			return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("闂備礁鍚嬮崕鎶藉床閼艰翰浜?Pixiv 濠电偠鎻徊鍓у垝瀹€鍕鐟滃繘骞忛悩缁樻櫆闁芥ê顦竟鍫熺節閵忊€冲姸缂侇喖澧介幉? %v", fetchErr), nil)
 		}
 		log.Warn().Err(fetchErr).Str("pid", pidStr).Msg("Failed to refresh image detail from Pixiv, falling back to local DB")
 	}
 
 	image, err := database.GetImageByIdCurrent(pid)
 	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusNotFound, fmt.Sprintf("鐠囪褰囨担婊冩惂鐠囷附鍎忔径杈Е: %v", err), nil)
+		return sendCommonResponse(ctx, fiber.StatusNotFound, fmt.Sprintf("闂佽崵濮村ú鈺咁敋瑜戦妵鎰板炊閵婏箑顎撳┑鐘诧工閸燁垶骞嗛崒鐐村仯闁搞儳鍏樺顕€鏌涙惔锛勭鐎垫澘瀚蹇涱敃閵? %v", err), nil)
 	}
 
 	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
@@ -595,7 +635,7 @@ func getNormalizedImageByPid(ctx *fiber.Ctx) error {
 	})
 }
 
-func fetchPixivFollowingFromPixiv(userID string, offset int, limit int) (map[string]interface{}, error) {
+func fetchPixivFollowingFromPixiv(userID string, offset int, limit int, pixivCookie string) (map[string]interface{}, error) {
 	baseURL := fmt.Sprintf("https://www.pixiv.net/ajax/user/%s/following", userID)
 	params := url.Values{}
 	params.Add("offset", strconv.Itoa(offset))
@@ -622,7 +662,7 @@ func fetchPixivFollowingFromPixiv(userID string, offset int, limit int) (map[str
 		return nil, fmt.Errorf("%w: creating request: %w", ErrInternalSetupFailed, err)
 	}
 
-	err = setPixivHeaders(req, "")
+	err = setPixivHeadersWithCookie(req, pixivCookie, "")
 	if err != nil {
 		log.Error().Err(err).Msg("fetchPixivFollowingFromPixiv: Failed to set common headers")
 		return nil, fmt.Errorf("%w: setting common headers: %w", ErrInternalSetupFailed, err)
@@ -664,11 +704,19 @@ func fetchPixivFollowingFromPixiv(userID string, offset int, limit int) (map[str
 }
 
 func fetchPixivUserAvatarFromPixiv(userID string, proxyStr string) (string, error) {
+	pixivCookie, err := database.GetPixivCookie()
+	if err != nil {
+		return "", err
+	}
+	return fetchPixivUserAvatarFromPixivWithCookie(userID, proxyStr, pixivCookie)
+}
+
+func fetchPixivUserAvatarFromPixivWithCookie(userID string, proxyStr string, pixivCookie string) (string, error) {
 	transport := &http.Transport{}
 	if proxyStr != "" {
 		proxyURL, err := url.Parse(proxyStr)
 		if err != nil {
-			return "", fmt.Errorf("鐟欙絾鐎芥禒锝囨倞婢惰精瑙? %w", err)
+			return "", fmt.Errorf("闂佽崵鍠愰悷杈╁緤妤ｅ啯鍊甸柤鎭掑劤椤╃兘鏌ㄥ┑鍡樺闁稿﹦鍋涢…鍧楀箚閹殿喚缈遍柣? %w", err)
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
@@ -680,33 +728,33 @@ func fetchPixivUserAvatarFromPixiv(userID string, proxyStr string) (string, erro
 	fullURL := fmt.Sprintf("https://www.pixiv.net/ajax/user/%s?full=1&lang=zh", userID)
 	req, err := http.NewRequest("GET", fullURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("閸掓稑缂撻悽銊﹀煕娣団剝浼呯拠閿嬬湴婢惰精瑙? %w", err)
+		return "", fmt.Errorf("闂備礁鎲＄敮妤冪矙閹寸姷纾介柟鍓х帛閸嬨劑鏌曟繝蹇曠暠闁绘挻娲栬彁闁搞儻绲芥晶鎻捗归悡搴㈠櫧闁归濞€閺屻劎鈧綆鍓氶崟鐐節閵忊€冲姸缂侇喖澧介幉? %w", err)
 	}
-	if err = setPixivHeaders(req, ""); err != nil {
-		return "", fmt.Errorf("鐠佸墽鐤嗛悽銊﹀煕娣団剝浼呯拠閿嬬湴婢舵潙銇戠拹? %w", err)
+	if err = setPixivHeadersWithCookie(req, pixivCookie, ""); err != nil {
+		return "", fmt.Errorf("闂佽崵濮崇粈浣规櫠娴犲鍋柛鈩冪⊕閸嬨劑鏌曟繝蹇曠暠闁绘挻娲栬彁闁搞儻绲芥晶鎻捗归悡搴㈠櫧闁归濞€閺屻劎鈧綆鍓氶崟鐐節閵忥絽鐓愭繛鍏肩懇婵＄敻骞嬮悩鍐差伕? %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Referer", "https://www.pixiv.net/")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("鐠囬攱鐪?Pixiv 閻劍鍩涙穱鈩冧紖婢惰精瑙? %w", err)
+		return "", fmt.Errorf("闂佽崵濮村ú顓㈠绩闁秵鍎?Pixiv 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴炵懅閳瑰秹鏌嶉埡浣告殨缂佽鲸鐗曢…鍧楀箚閹殿喚缈遍柣? %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("Pixiv 閻劍鍩涙穱鈩冧紖閹恒儱褰涙潻鏂挎礀瀵倸鐖?%d: %s", resp.StatusCode, string(bodyBytes))
+		return "", fmt.Errorf("Pixiv 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴炵懅閳瑰秹鏌嶉埡浣告殨缂佽鲸鐗犻弻鐔煎箒閹烘垵濮庨悷婊呭缁嬫帒顭囨繝姘闁圭娴烽ˇ銉╂倵濞堝灝鏋涢柛濠冩倐閹?%d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("鐠囪褰?Pixiv 閻劍鍩涙穱鈩冧紖婢惰精瑙? %w", err)
+		return "", fmt.Errorf("闂佽崵濮村ú鈺咁敋瑜戦妵?Pixiv 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴炵懅閳瑰秹鏌嶉埡浣告殨缂佽鲸鐗曢…鍧楀箚閹殿喚缈遍柣? %w", err)
 	}
 
 	var pixivData map[string]interface{}
 	if err = jsoniter.Unmarshal(bodyBytes, &pixivData); err != nil {
-		return "", fmt.Errorf("鐟欙絾鐎?Pixiv 閻劍鍩涙穱鈩冧紖婢惰精瑙? %w", err)
+		return "", fmt.Errorf("闂佽崵鍠愰悷杈╁緤妤ｅ啯鍊?Pixiv 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴炵懅閳瑰秹鏌嶉埡浣告殨缂佽鲸鐗曢…鍧楀箚閹殿喚缈遍柣? %w", err)
 	}
 
 	bodyMap, ok := pixivData["body"].(map[string]interface{})
@@ -720,67 +768,14 @@ func fetchPixivUserAvatarFromPixiv(userID string, proxyStr string) (string, erro
 	return imageBig, nil
 }
 
-type FollowingRequestPayload struct {
-	UserID string `json:"userID"`
-	Offset *int   `json:"offset"`
-	Limit  *int   `json:"limit"`
-}
-
-func getFollowingAuthorsHandler(ctx *fiber.Ctx) error {
-	userID := strings.TrimSpace(ctx.Query("user_id"))
-	if userID == "" {
-		currentUserID, err := getCurrentPixivUserID()
-		if err != nil {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "閺冪姵纭剁拠鍡楀焼瑜版挸澧?Pixiv 閻劍鍩涢敍宀冾嚞閸忓牊娲块弬?cookie", nil)
-		}
-		userID = currentUserID
-	}
-
-	offset := 0
-	if rawOffset := strings.TrimSpace(ctx.Query("offset")); rawOffset != "" {
-		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= 0 {
-			offset = parsed
-		}
-	}
-
-	limit := followingAuthorsDefaultLimit
-	if rawLimit := strings.TrimSpace(ctx.Query("limit")); rawLimit != "" {
-		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
-			limit = parsed
-		}
-	}
-	if limit > followingAuthorsMaxLimit {
-		limit = followingAuthorsMaxLimit
-	}
-
-	pixivData, err := fetchPixivFollowingFromPixiv(userID, offset, limit)
-	if err != nil {
-		return respondFollowingUsersError(ctx, err)
-	}
-
-	authors, total, err := buildFollowingAuthorSummaries(pixivData)
-	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("閺佸鎮婇崗铏暈娴ｆ粏鈧懎鍨悰銊ャ亼鐠? %v", err), nil)
-	}
-
-	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
-		"authors":  authors,
-		"total":    total,
-		"offset":   offset,
-		"limit":    limit,
-		"user_id":  userID,
-		"has_more": offset+len(authors) < total,
-	})
-}
-
 func getFollowingAuthorsHandlerV2(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
 	userID := strings.TrimSpace(ctx.Query("user_id"))
 	if userID == "" {
-		currentUserID, err := getCurrentPixivUserID()
-		if err != nil {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "閺冪姵纭剁拠鍡楀焼瑜版挸澧?Pixiv 閻劍鍩涢敍宀冾嚞閸忓牊娲块弬?cookie", nil)
-		}
-		userID = currentUserID
+		userID = pixivCtx.PixivUserID
 	}
 
 	offset := 0
@@ -804,7 +799,7 @@ func getFollowingAuthorsHandlerV2(ctx *fiber.Ctx) error {
 	forceRefresh := firstBool(ctx.Query("force"), ctx.Query("refresh"))
 	query := strings.TrimSpace(ctx.Query("query"))
 
-	allAuthors, total, err := getAllFollowingAuthorSummaries(userID, forceRefresh)
+	allAuthors, total, err := getAllFollowingAuthorSummaries(userID, forceRefresh, pixivCtx.Cookie)
 	if err != nil {
 		return respondFollowingUsersError(ctx, err)
 	}
@@ -835,90 +830,28 @@ func getFollowingAuthorsHandlerV2(ctx *fiber.Ctx) error {
 	})
 }
 
-func postFollowingUsersHandler(ctx *fiber.Ctx) error {
-	var payload FollowingRequestPayload
-	if err := ctx.BodyParser(&payload); err != nil {
-		log.Error().Err(err).Str("body", string(ctx.Body())).Msg("Handler: Cannot parse request body JSON")
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "閺冪姵鏅ラ惃鍕嚞濮瑰倷缍?JSON 閺嶇厧绱?(Invalid request body JSON format)", nil)
-	}
-
-	if payload.UserID == "" {
-		log.Error().Msg("Handler: Missing or empty userID in request body")
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "鐠囬攱鐪版担鎾茶厬韫囧懘銆忛崠鍛儓閺堝鏅ラ惃?userID (Request body must contain a valid userID)", nil)
-	}
-	userID := payload.UserID
-
-	defaultOffset := 0
-	defaultLimit := 24
-
-	offset := defaultOffset
-	if payload.Offset != nil {
-		if *payload.Offset >= 0 {
-			offset = *payload.Offset
-		} else {
-			log.Warn().Int("providedOffset", *payload.Offset).Msg("Handler: Provided offset is negative, using default")
-		}
-	}
-
-	limit := defaultLimit
-	if payload.Limit != nil {
-		if *payload.Limit > 0 {
-			limit = *payload.Limit
-		} else {
-			log.Warn().Int("providedLimit", *payload.Limit).Msg("Handler: Provided limit is invalid, using default")
-		}
-	}
-
-	log.Info().Str("userID", userID).Int("offset", offset).Int("limit", limit).Msg("Handler: Processing request for user following list")
-
-	pixivData, err := fetchPixivFollowingFromPixiv(userID, offset, limit)
-
-	if err != nil {
-		log.Error().Err(err).Str("userID", userID).Msg("Handler: Error received from fetchPixivFollowingFromPixiv")
-		if errors.Is(err, ErrInternalSetupFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "閸愬懘鍎撮張宥呭閸ｃ劏顔曠純顕€鏁婄拠?(Internal server setup error)", nil)
-		} else if errors.Is(err, ErrPixivRequestFailed) {
-			return sendCommonResponse(ctx, fiber.StatusServiceUnavailable, "閺冪姵纭舵潻鐐村复閸?Pixiv API (Could not connect to Pixiv API)", nil)
-		} else if isPixivAuthFailure(err) {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
-		} else if errors.Is(err, ErrPixivBadStatus) {
-			errMsg := fmt.Sprintf("Pixiv API 鐠囬攱鐪版径杈Е (Pixiv API request failed): %v", err)
-			return sendCommonResponse(ctx, fiber.StatusBadGateway, errMsg, nil)
-		} else if errors.Is(err, ErrPixivReadBodyFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐠囪褰?Pixiv 閸濆秴绨叉径杈Е (Failed to read Pixiv response)", nil)
-		} else if errors.Is(err, ErrPixivParseFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐟欙絾鐎?Pixiv 閸濆秴绨叉径杈Е (Failed to parse Pixiv response)", nil)
-		} else {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "婢跺嫮鎮婄拠閿嬬湴閺冭泛褰傞悽鐔告弓閻儱鍞撮柈銊╂晩鐠?(Unknown internal error processing request)", nil)
-		}
-	}
-	log.Info().Str("userID", userID).Msg("Handler: Successfully processed request, sending response")
-	return sendCommonResponse(ctx, fiber.StatusOK, "閹存劕濮涢懢宄板絿閸忚櫕鏁為崚妤勩€?(Successfully retrieved following list)", pixivData)
-
-}
-
 func respondFollowingUsersError(ctx *fiber.Ctx, err error) error {
 	if errors.Is(err, ErrInternalSetupFailed) {
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "internal server setup error", nil)
 	}
 	if errors.Is(err, ErrPixivRequestFailed) {
-		return sendCommonResponse(ctx, fiber.StatusServiceUnavailable, "閺冪姵纭舵潻鐐村复閸?Pixiv", nil)
+		return sendCommonResponse(ctx, fiber.StatusServiceUnavailable, "闂備礁鎼崯鐗堟叏閻㈠灚鍏滈柤绋跨仛娴溿倝鏌ｉ幇顓熺稇濠㈣泛绉归弻?Pixiv", nil)
 	}
 	if errors.Is(err, ErrPixivBadStatus) {
-		errMsg := fmt.Sprintf("Pixiv 閸忚櫕鏁為幒銉ュ經鐠囬攱鐪版径杈Е: %v", err)
+		errMsg := fmt.Sprintf("Pixiv 闂備胶顭堢换妤€鈻嶉弴銏犳瀬闁绘劕鎼粻鎶芥煏婢跺牆鍔氱紓宥嗘崌閹綊宕堕浣规殸闂佹椿浜炴晶妤€顕ラ崟顒佺秶妞ゆ劑鍎? %v", err)
 		if isPixivAuthFailure(err) {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
+			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 闁诲海鎳撻幉陇銇愰崘顔嘉﹂柟杈剧畱閺嬩線鏌涢銈呮瀻闁诲繑顨婇弻鈩冨緞婵犲倹娈诲┑鈥冲⒔閸庛倗绮欐径濠庡悑闁割偅绻傞弸娆撴⒑閹稿海鈽夐柣顓濈窔椤㈡岸顢楅崟顐ゎ槯闂佸壊鍋嗛崰鎰棯椤栫偞鐓?cookie", nil)
 		}
 		return sendCommonResponse(ctx, fiber.StatusBadGateway, errMsg, nil)
 	}
 	if errors.Is(err, ErrPixivReadBodyFailed) {
-		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐠囪褰?Pixiv 閸濆秴绨叉径杈Е", nil)
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "failed to read Pixiv response", nil)
 	}
 	if errors.Is(err, ErrPixivParseFailed) {
-		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐟欙絾鐎?Pixiv 閸濆秴绨叉径杈Е", nil)
+		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "failed to parse Pixiv response", nil)
 	}
 	if isPixivAuthFailure(err) {
-		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 闁诲海鎳撻幉陇銇愰崘顔嘉﹂柟杈剧畱閺嬩線鏌涢銈呮瀻闁诲繑顨婇弻鈩冨緞婵犲倹娈诲┑鈥冲⒔閸庛倗绮欐径濠庡悑闁割偅绻傞弸娆撴⒑閹稿海鈽夐柣顓濈窔椤㈡岸顢楅崟顐ゎ槯闂佸壊鍋嗛崰鎰棯椤栫偞鐓?cookie", nil)
 	}
 	return sendCommonResponse(ctx, fiber.StatusInternalServerError, "unknown following list error", nil)
 }
@@ -951,7 +884,7 @@ func buildFollowingAuthorSummaries(pixivData map[string]interface{}) ([]structs.
 	return summaries, total, nil
 }
 
-func getAllFollowingAuthorSummaries(userID string, forceRefresh bool) ([]structs.FollowedAuthorSummary, int, error) {
+func getAllFollowingAuthorSummaries(userID string, forceRefresh bool, pixivCookie string) ([]structs.FollowedAuthorSummary, int, error) {
 	if !forceRefresh {
 		if cachedAuthors, cachedTotal, ok := loadFollowingAuthorsCache(userID); ok {
 			return cachedAuthors, cachedTotal, nil
@@ -963,7 +896,7 @@ func getAllFollowingAuthorSummaries(userID string, forceRefresh bool) ([]structs
 	offset := 0
 
 	for {
-		pixivData, err := fetchPixivFollowingFromPixiv(userID, offset, followingAuthorsMaxLimit)
+		pixivData, err := fetchPixivFollowingFromPixiv(userID, offset, followingAuthorsMaxLimit, pixivCookie)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1208,9 +1141,9 @@ func countFollowingPreviewWorks(userMap map[string]interface{}) int {
 	return len(illusts)
 }
 
-func fetchFollowLatestIllustsFromPixiv(page int, mode, lang, userID string) ([]structs.Image, error) {
+func fetchFollowLatestIllustsFromPixiv(page int, mode, lang, userID string, pixivCookie string) ([]structs.Image, error) {
 	baseURL := "https://www.pixiv.net/touch/ajax/follow/latest"
-	// userID 娴犲懐鏁ゆ禍搴ゎ啎缂冾喛顕Ч鍌氥仈閵?	baseURL := "https://www.pixiv.net/touch/ajax/follow/latest"
+	// userID 濠电偛顕慨鎾箠閹版澘鏋侀柕鍫濇椤╂煡骞栧ǎ顒€鈧倝宕惔锝囩＝闁告劖鍎抽弸锔姐亜閺囥劌澧弫鍫ユ煕鐏炴儳鎼稿ù鐘茬墦閺?	baseURL := "https://www.pixiv.net/touch/ajax/follow/latest"
 	params := url.Values{}
 	params.Add("type", "illusts")
 	params.Add("p", strconv.Itoa(page))
@@ -1232,7 +1165,7 @@ func fetchFollowLatestIllustsFromPixiv(page int, mode, lang, userID string) ([]s
 		return nil, fmt.Errorf("%w: creating request: %w", ErrInternalSetupFailed, err)
 	}
 
-	err = setPixivHeaders(req, userID)
+	err = setPixivHeadersWithCookie(req, pixivCookie, userID)
 	if err != nil {
 		log.Error().Err(err).Msg("fetchFollowLatestIllusts: Failed to set common headers")
 		return nil, fmt.Errorf("%w: setting common headers: %w", ErrInternalSetupFailed, err)
@@ -1374,16 +1307,20 @@ type FollowLatestRequestPayload struct {
 }
 
 func postFollowLatestIllustsHandler(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	var payload FollowLatestRequestPayload
 	if err := ctx.BodyParser(&payload); err != nil {
 		log.Error().Err(err).Str("body", string(ctx.Body())).Msg("Handler: Cannot parse request body JSON for follow_latest")
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "閺冪姵鏅ラ惃鍕嚞濮瑰倷缍?JSON 閺嶇厧绱?(Invalid request body JSON format)", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "闂備礁鎼崯鐗堟叏閻㈢鐤鹃柕澶嗘櫆閸庡秹鏌涢弴銊ユ珮闁搞倗鍋為幈銊╂偡閺夊簱鍋撴搴ｇ?JSON 闂備礁鎼粔鍫曞储瑜忓Σ?(Invalid request body JSON format)", nil)
 	}
-	if payload.UserID == "" {
-		log.Error().Msg("Handler: Missing or empty userID in request body for follow_latest")
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "鐠囬攱鐪版担鎾茶厬韫囧懘銆忛崠鍛儓閺堝鏅ラ惃?userID (Request body must contain a valid userID)", nil)
+	userID := strings.TrimSpace(payload.UserID)
+	if userID == "" {
+		userID = pixivCtx.PixivUserID
 	}
-	userID := payload.UserID
 	defaultPage := 1
 	defaultMode := "all"
 	defaultLang := "zh"
@@ -1409,41 +1346,45 @@ func postFollowLatestIllustsHandler(ctx *fiber.Ctx) error {
 		log.Warn().Str("providedLang", *payload.Lang).Msg("Handler: Provided lang is empty, using default")
 	}
 	log.Info().Str("userID", userID).Int("page", page).Str("mode", mode).Str("lang", lang).Msg("Handler: Processing request for follow latest illusts")
-	pixivData, err := fetchFollowLatestIllustsFromPixiv(page, mode, lang, userID)
+	pixivData, err := fetchFollowLatestIllustsFromPixiv(page, mode, lang, userID, pixivCtx.Cookie)
 
 	if err != nil {
 		log.Error().Err(err).Str("userID", userID).Int("page", page).Str("mode", mode).Str("lang", lang).Msg("Handler: Error received from fetchFollowLatestIllusts")
 		if errors.Is(err, ErrInternalSetupFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "閸愬懘鍎撮張宥呭閸ｃ劏顔曠純顕€鏁婄拠?(Internal server setup error)", nil)
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "闂備礁鎲￠崝鏇㈠箠濮椻偓瀹曟洟骞橀鐓庣彉閻庡箍鍎遍幊搴綖閵堝鐓曢柨婵嗗暙婵偓濡炪倖姊瑰ú婊呮閺冨牜鏁嬮柍褜鍓熷顐ｇ節閸曨剙鐝?(Internal server setup error)", nil)
 		} else if errors.Is(err, ErrPixivRequestFailed) {
-			return sendCommonResponse(ctx, fiber.StatusServiceUnavailable, "閺冪姵纭舵潻鐐村复閸?Pixiv API (Could not connect to Pixiv API)", nil)
+			return sendCommonResponse(ctx, fiber.StatusServiceUnavailable, "闂備礁鎼崯鐗堟叏閻㈠灚鍏滈柤绋跨仛娴溿倝鏌ｉ幇顓熺稇濠㈣泛绉归弻?Pixiv API (Could not connect to Pixiv API)", nil)
 		} else if errors.Is(err, ErrPixivBadStatus) {
-			errMsg := fmt.Sprintf("Pixiv API 鐠囬攱鐪版径杈Е (Pixiv API request failed): %v", err)
+			errMsg := fmt.Sprintf("Pixiv API 闂佽崵濮村ú顓㈠绩闁秵鍎戦柣妤€鐗嗙欢鐐哄级閸偄浜悮?(Pixiv API request failed): %v", err)
 			var statusCode int
-			if _, scanErr := fmt.Sscanf(err.Error(), "Pixiv API (follow_latest) 鏉╂柨娲栭柨娆掝嚖閻樿埖鈧? %d", &statusCode); scanErr == nil {
+			if _, scanErr := fmt.Sscanf(err.Error(), "Pixiv API (follow_latest) 闂佸搫顦弲婊堝蓟閵娿儍娲冀椤撶喓鍙嗗┑鐐叉鐢晠宕甸弽顓熺厽婵☆垰鐏濋悡鎰版煃? %d", &statusCode); scanErr == nil {
 				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 					return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv authentication failed", nil)
 				}
 			}
 			return sendCommonResponse(ctx, fiber.StatusBadGateway, errMsg, nil)
 		} else if errors.Is(err, ErrPixivReadBodyFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐠囪褰?Pixiv 閸濆秴绨叉径杈Е (Failed to read Pixiv response)", nil)
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "闂佽崵濮村ú鈺咁敋瑜戦妵?Pixiv 闂備礁鎲＄换鍌滅矓鐎垫瓕濮抽柛娆忣槸缁剁偤寮堕崼顐函鐞?(Failed to read Pixiv response)", nil)
 		} else if errors.Is(err, ErrPixivParseFailed) {
-			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "鐟欙絾鐎?Pixiv 閸濆秴绨叉径杈Е (Failed to parse Pixiv response)", nil)
+			return sendCommonResponse(ctx, fiber.StatusInternalServerError, "闂佽崵鍠愰悷杈╁緤妤ｅ啯鍊?Pixiv 闂備礁鎲＄换鍌滅矓鐎垫瓕濮抽柛娆忣槸缁剁偤寮堕崼顐函鐞?(Failed to parse Pixiv response)", nil)
 		}
 		return sendCommonResponse(ctx, fiber.StatusInternalServerError, "unknown following feed error", nil)
 
 	}
 
 	log.Info().Str("userID", userID).Int("page", page).Str("mode", mode).Msg("Handler: Successfully processed follow_latest request, sending response")
-	return sendCommonResponse(ctx, fiber.StatusOK, "閹存劕濮涢懢宄板絿閸忚櫕鏁為悽銊﹀煕閻ㄥ嫭娓堕弬鐗堝絻閻?(Successfully retrieved latest illustrations from followed users)", map[string]interface{}{
+	return sendCommonResponse(ctx, fiber.StatusOK, "闂備胶鎳撻悺銊╁礉閺囩喐鍙忔繛鎴欏灪閸ゆ梻鈧懓瀚妯煎緤閸ф鐓曢煫鍥ㄧ閻濐亪鏌℃担鍝勪槐闁诡喕绮欐俊鎼佹晝閳ь剟鎮￠弴銏＄厽闁靛鍎遍顏呯箾閹惧磭鍩ｇ€殿噮鍓熼幃褔宕煎┑鍫偡闂?(Successfully retrieved latest illustrations from followed users)", map[string]interface{}{
 		"images": pixivData})
 }
 
 func getImageRecommendations(ctx *fiber.Ctx) error {
 	pidStr := ctx.Params("pid")
 	if pidStr == "" {
-		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缂傚搫鐨?PID", nil)
+		return sendCommonResponse(ctx, fiber.StatusBadRequest, "缂傚倸鍊搁崐鎼佸箹椤愶附鍎?PID", nil)
+	}
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
 	}
 
 	offset, err := strconv.Atoi(ctx.Query("offset", "0"))
@@ -1462,22 +1403,19 @@ func getImageRecommendations(ctx *fiber.Ctx) error {
 		limit = 30
 	}
 
-	userID, err := getCurrentPixivUserID()
-	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "閺冪姵纭剁拠鍡楀焼瑜版挸澧?Pixiv 閻劍鍩涢敍宀冾嚞閸忓牊娲块弬?cookie", nil)
-	}
+	userID := pixivCtx.PixivUserID
 
 	fetchLimit := limit + offset
 	if fetchLimit > 30 {
 		fetchLimit = 30
 	}
 
-	payload, err := fetchIllustRecommendInit(pidStr, fetchLimit, "zh", userID)
+	payload, err := fetchIllustRecommendInit(pidStr, fetchLimit, "zh", userID, pixivCtx.Cookie)
 	if err != nil {
 		if isPixivAuthFailure(err) {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
+			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 闁诲海鎳撻幉陇銇愰崘顔嘉﹂柟杈剧畱閺嬩線鏌涢銈呮瀻闁诲繑顨婇弻鈩冨緞婵犲倹娈诲┑鈥冲⒔閸庛倗绮欐径濠庡悑闁割偅绻傞弸娆撴⒑閹稿海鈽夐柣顓濈窔椤㈡岸顢楅崟顐ゎ槯闂佸壊鍋嗛崰鎰棯椤栫偞鐓?cookie", nil)
 		}
-		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("閼惧嘲褰囬惄绋垮彠閹恒劏宕樻径杈Е: %v", err), nil)
+		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("闂備礁鍚嬮崕鎶藉床閼艰翰浜归柛銉墯閸庡海绱掔€ｎ亞浠㈢憸鎵█閺岀喖骞侀幒鎴濐潊閻庤娲樿摫鐎垫澘瀚蹇涱敃閵? %v", err), nil)
 	}
 
 	body, _ := payload["body"].(map[string]interface{})
@@ -1524,12 +1462,12 @@ func getImageRecommendations(ctx *fiber.Ctx) error {
 		})
 	}
 
-	triggerBackgroundIllustImports(importIDs, "recommendations")
+	triggerBackgroundIllustImportsWithCookie(importIDs, "recommendations", pixivCtx.Cookie)
 	targetCount := offset + limit
 	if len(recommendations) < targetCount && len(nextIDs) > 0 {
 		neededCount := targetCount - len(recommendations)
 		nextDetailIDs := takeStringIDs(nextIDs, neededCount)
-		detailMaps, detailErr := fetchIllustDetailsManyFromPixiv(nextDetailIDs, "zh", userID)
+		detailMaps, detailErr := fetchIllustDetailsManyFromPixiv(nextDetailIDs, "zh", userID, pixivCtx.Cookie)
 		if detailErr != nil {
 			log.Warn().Err(detailErr).Str("seed_pid", pidStr).Msg("Failed to hydrate recommendation nextIds")
 		} else {
@@ -1548,7 +1486,7 @@ func getImageRecommendations(ctx *fiber.Ctx) error {
 					break
 				}
 			}
-			triggerBackgroundIllustImports(importIDs, "recommendation_next_ids")
+			triggerBackgroundIllustImportsWithCookie(importIDs, "recommendation_next_ids", pixivCtx.Cookie)
 		}
 	}
 	start := offset
@@ -1571,6 +1509,11 @@ func getImageRecommendations(ctx *fiber.Ctx) error {
 }
 
 func getDiscoveryRecommendations(ctx *fiber.Ctx) error {
+	pixivCtx, err := requireRequestPixivContext(ctx)
+	if err != nil {
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
+	}
+
 	limit, err := strconv.Atoi(ctx.Query("limit", "30"))
 	if err != nil || limit <= 0 {
 		limit = 30
@@ -1586,10 +1529,7 @@ func getDiscoveryRecommendations(ctx *fiber.Ctx) error {
 	seenPIDs := parseSeenPidSet(ctx.Query("seen"))
 	filters := parseDiscoveryFilters(ctx)
 
-	userID, err := getCurrentPixivUserID()
-	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie unavailable", nil)
-	}
+	userID := pixivCtx.PixivUserID
 
 	recommendations := make([]structs.RecommendationImage, 0, limit)
 	importIDs := make([]string, 0, limit)
@@ -1620,7 +1560,7 @@ func getDiscoveryRecommendations(ctx *fiber.Ctx) error {
 
 	const maxDiscoveryAttempts = 4
 	for attempt := 0; attempt < maxDiscoveryAttempts && len(recommendations) < limit; attempt++ {
-		touchRecommendations, touchErr := fetchTouchRecommenderRecommendations(mode, "zh", userID, limit-len(recommendations), seenPIDs)
+		touchRecommendations, touchErr := fetchTouchRecommenderRecommendations(mode, "zh", userID, pixivCtx.Cookie, limit-len(recommendations), seenPIDs)
 		if touchErr == nil {
 			addedThisAttempt := 0
 			for _, recommendation := range touchRecommendations {
@@ -1644,7 +1584,7 @@ func getDiscoveryRecommendations(ctx *fiber.Ctx) error {
 			fetchLimit = 60
 		}
 
-		payload, err := fetchDiscoveryArtworksFromPixiv(fetchLimit, mode, "zh", userID)
+		payload, err := fetchDiscoveryArtworksFromPixiv(fetchLimit, mode, "zh", userID, pixivCtx.Cookie)
 		if err != nil {
 			if isPixivAuthFailure(err) {
 				return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie invalid or permission denied", nil)
@@ -1671,7 +1611,7 @@ func getDiscoveryRecommendations(ctx *fiber.Ctx) error {
 		}
 	}
 
-	triggerBackgroundIllustImports(importIDs, "discovery")
+	triggerBackgroundIllustImportsWithCookie(importIDs, "discovery", pixivCtx.Cookie)
 
 	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"images":   recommendations,
@@ -1978,8 +1918,8 @@ func takeStringIDs(ids []string, count int) []string {
 	return result
 }
 
-func fetchTouchRecommenderRecommendations(mode string, lang string, userID string, limit int, seenPIDs map[int]struct{}) ([]structs.RecommendationImage, error) {
-	payload, err := fetchTouchRecommenderIllustFromPixiv(mode, lang, userID)
+func fetchTouchRecommenderRecommendations(mode string, lang string, userID string, pixivCookie string, limit int, seenPIDs map[int]struct{}) ([]structs.RecommendationImage, error) {
+	payload, err := fetchTouchRecommenderIllustFromPixiv(mode, lang, userID, pixivCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -1992,7 +1932,7 @@ func fetchTouchRecommenderRecommendations(mode string, lang string, userID strin
 		if limit > 0 && len(ids) > limit {
 			ids = ids[:limit]
 		}
-		detailMaps, err = fetchIllustDetailsManyFromPixiv(ids, lang, userID)
+		detailMaps, err = fetchIllustDetailsManyFromPixiv(ids, lang, userID, pixivCookie)
 		if err != nil {
 			return nil, err
 		}
@@ -2023,24 +1963,25 @@ func getDailyRankingHandler(ctx *fiber.Ctx) error {
 	mode := normalizeRankingMode(ctx.Query("mode", "daily"))
 	date := normalizeRankingDate(ctx.Query("date"))
 
-	userID, err := getCurrentPixivUserID()
+	pixivCtx, err := requireRequestPixivContext(ctx)
 	if err != nil {
-		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "閺冪姵纭剁拠鍡楀焼瑜版挸澧?Pixiv 閻劍鍩涢敍宀冾嚞閸忓牊娲块弬?cookie", nil)
+		return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv session unavailable", nil)
 	}
 
-	rankingImages, dateLabel, err := fetchDailyRankingFromPixiv(page, mode, date, userID)
+	userID := pixivCtx.PixivUserID
+	rankingImages, dateLabel, err := fetchDailyRankingFromPixiv(page, mode, date, userID, pixivCtx.Cookie)
 	if err != nil {
 		if isPixivAuthFailure(err) {
-			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 瀹告彃銇戦弫鍫熷灗閺夊啴妾烘稉宥堝喕閿涘矁顕崗鍫熸纯閺?cookie", nil)
+			return sendCommonResponse(ctx, fiber.StatusUnauthorized, "Pixiv cookie 闁诲海鎳撻幉陇銇愰崘顔嘉﹂柟杈剧畱閺嬩線鏌涢銈呮瀻闁诲繑顨婇弻鈩冨緞婵犲倹娈诲┑鈥冲⒔閸庛倗绮欐径濠庡悑闁割偅绻傞弸娆撴⒑閹稿海鈽夐柣顓濈窔椤㈡岸顢楅崟顐ゎ槯闂佸壊鍋嗛崰鎰棯椤栫偞鐓?cookie", nil)
 		}
-		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("閼惧嘲褰?Pixiv 閺冦儲顪佹径杈Е: %v", err), nil)
+		return sendCommonResponse(ctx, fiber.StatusBadGateway, fmt.Sprintf("闂備礁鍚嬮崕鎶藉床閼艰翰浜?Pixiv 闂備礁鎼崯銊╁磿閺屻儮鈧梹鎷呴悷鎵獮闁哄鐗滈崑澶庮杺: %v", err), nil)
 	}
 
 	importIDs := make([]string, 0, len(rankingImages))
 	for _, image := range rankingImages {
 		importIDs = append(importIDs, strconv.Itoa(image.PID))
 	}
-	triggerBackgroundIllustImports(importIDs, "daily_ranking")
+	triggerBackgroundIllustImportsWithCookie(importIDs, "daily_ranking", pixivCtx.Cookie)
 
 	return sendCommonResponse(ctx, fiber.StatusOK, "success", map[string]interface{}{
 		"page":       page,
@@ -2084,7 +2025,7 @@ func normalizeRankingDate(date string) string {
 	return date
 }
 
-func fetchDailyRankingFromPixiv(page int, mode string, date string, userID string) ([]structs.DailyRankingImage, string, error) {
+func fetchDailyRankingFromPixiv(page int, mode string, date string, userID string, pixivCookie string) ([]structs.DailyRankingImage, string, error) {
 	baseURL := "https://www.pixiv.net/ranking.php"
 	params := url.Values{}
 	params.Add("mode", mode)
@@ -2113,7 +2054,7 @@ func fetchDailyRankingFromPixiv(page int, mode string, date string, userID strin
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: create daily ranking request: %w", ErrInternalSetupFailed, err)
 	}
-	if err = setPixivHeaders(req, userID); err != nil {
+	if err = setPixivHeadersWithCookie(req, pixivCookie, userID); err != nil {
 		return nil, "", fmt.Errorf("%w: set daily ranking headers: %w", ErrInternalSetupFailed, err)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -2187,7 +2128,7 @@ func fetchDailyRankingFromPixiv(page int, mode string, date string, userID strin
 	return images, dateLabel, nil
 }
 
-func fetchIllustRecommendInit(illustID string, limit int, lang string, userID string) (map[string]interface{}, error) {
+func fetchIllustRecommendInit(illustID string, limit int, lang string, userID string, pixivCookie string) (map[string]interface{}, error) {
 	baseURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s/recommend/init", illustID)
 	params := url.Values{}
 	params.Add("limit", strconv.Itoa(limit))
@@ -2208,7 +2149,7 @@ func fetchIllustRecommendInit(illustID string, limit int, lang string, userID st
 		log.Error().Err(err).Str("url", fullURL).Msg("fetchIllustRecommendInit: Failed to create request object")
 		return nil, fmt.Errorf("%w: creating request: %w", ErrInternalSetupFailed, err)
 	}
-	err = setPixivHeaders(req, userID)
+	err = setPixivHeadersWithCookie(req, pixivCookie, userID)
 	if err != nil {
 		log.Error().Err(err).Msg("fetchIllustRecommendInit: Failed to set common headers")
 		return nil, fmt.Errorf("%w: setting common headers: %w", ErrInternalSetupFailed, err)
@@ -2247,7 +2188,7 @@ func fetchIllustRecommendInit(illustID string, limit int, lang string, userID st
 	return pixivData, nil
 }
 
-func fetchTouchRecommenderIllustFromPixiv(mode string, lang string, userID string) (map[string]interface{}, error) {
+func fetchTouchRecommenderIllustFromPixiv(mode string, lang string, userID string, pixivCookie ...string) (map[string]interface{}, error) {
 	baseURL := "https://www.pixiv.net/touch/ajax/recommender/illust"
 	params := url.Values{}
 	params.Add("mode", mode)
@@ -2271,7 +2212,11 @@ func fetchTouchRecommenderIllustFromPixiv(mode string, lang string, userID strin
 	if err != nil {
 		return nil, fmt.Errorf("%w: create touch recommender request: %w", ErrInternalSetupFailed, err)
 	}
-	if err = setPixivHeaders(req, userID); err != nil {
+	if len(pixivCookie) > 0 {
+		if err = setPixivHeadersWithCookie(req, pixivCookie[0], userID); err != nil {
+			return nil, fmt.Errorf("%w: set touch recommender headers: %w", ErrInternalSetupFailed, err)
+		}
+	} else if err = setPixivHeadersWithCookie(req, "", userID); err != nil {
 		return nil, fmt.Errorf("%w: set touch recommender headers: %w", ErrInternalSetupFailed, err)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -2302,7 +2247,7 @@ func fetchTouchRecommenderIllustFromPixiv(mode string, lang string, userID strin
 	return payload, nil
 }
 
-func fetchIllustDetailsManyFromPixiv(illustIDs []string, lang string, userID string) ([]map[string]interface{}, error) {
+func fetchIllustDetailsManyFromPixiv(illustIDs []string, lang string, userID string, pixivCookie ...string) ([]map[string]interface{}, error) {
 	illustIDs = takeStringIDs(illustIDs, 60)
 	if len(illustIDs) == 0 {
 		return nil, nil
@@ -2333,7 +2278,11 @@ func fetchIllustDetailsManyFromPixiv(illustIDs []string, lang string, userID str
 	if err != nil {
 		return nil, fmt.Errorf("%w: create details/many request: %w", ErrInternalSetupFailed, err)
 	}
-	if err = setPixivHeaders(req, userID); err != nil {
+	if len(pixivCookie) > 0 {
+		if err = setPixivHeadersWithCookie(req, pixivCookie[0], userID); err != nil {
+			return nil, fmt.Errorf("%w: set details/many headers: %w", ErrInternalSetupFailed, err)
+		}
+	} else if err = setPixivHeadersWithCookie(req, "", userID); err != nil {
 		return nil, fmt.Errorf("%w: set details/many headers: %w", ErrInternalSetupFailed, err)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -2364,7 +2313,7 @@ func fetchIllustDetailsManyFromPixiv(illustIDs []string, lang string, userID str
 	return extractIllustMapsFromValue(payload["body"]), nil
 }
 
-func fetchDiscoveryArtworksFromPixiv(limit int, mode string, lang string, userID string) (map[string]interface{}, error) {
+func fetchDiscoveryArtworksFromPixiv(limit int, mode string, lang string, userID string, pixivCookie ...string) (map[string]interface{}, error) {
 	baseURL := "https://www.pixiv.net/ajax/discovery/artworks"
 	params := url.Values{}
 	params.Add("mode", mode)
@@ -2389,7 +2338,11 @@ func fetchDiscoveryArtworksFromPixiv(limit int, mode string, lang string, userID
 	if err != nil {
 		return nil, fmt.Errorf("%w: create discovery request: %w", ErrInternalSetupFailed, err)
 	}
-	if err = setPixivHeaders(req, userID); err != nil {
+	if len(pixivCookie) > 0 {
+		if err = setPixivHeadersWithCookie(req, pixivCookie[0], userID); err != nil {
+			return nil, fmt.Errorf("%w: set discovery headers: %w", ErrInternalSetupFailed, err)
+		}
+	} else if err = setPixivHeadersWithCookie(req, "", userID); err != nil {
 		return nil, fmt.Errorf("%w: set discovery headers: %w", ErrInternalSetupFailed, err)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -2566,239 +2519,4 @@ func extractStringList(value interface{}) []string {
 		}
 	}
 	return result
-}
-
-func updateAllPixivImages(concurrencyLimit int) error {
-	log.Info().Msg("Starting update process for all Pixiv images")
-
-	pids, err := database.GetAllPidsCurrent()
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to get all PIDs from database") // Structured error logging
-		return fmt.Errorf("failed to get pids to update: %w", err)
-	}
-
-	if len(pids) == 0 {
-		log.Info().Msg("No PIDs found in the database. Nothing to update.")
-		return nil
-	}
-
-	log.Info().
-		Int("pid_count", len(pids)).
-		Int("concurrency_limit", concurrencyLimit).
-		Msg("Found PIDs to process. Starting concurrent updates")
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrencyLimit)
-	errorChan := make(chan error, len(pids))
-	var errorCount int32 = 0
-	var processedCount int32 = 0
-
-	startTime := time.Now()
-	for _, pid := range pids {
-		wg.Add(1)
-		sem <- struct{}{}
-
-		go func(currentPid int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			log.Debug().Int("pid", currentPid).Msg("Processing PID")
-			_, err := fetchPixivIllustDataFromPixiv(strconv.Itoa(currentPid), "http://localhost:7890")
-
-			atomic.AddInt32(&processedCount, 1)
-			currentProcessed := atomic.LoadInt32(&processedCount)
-
-			if err != nil {
-				log.Error().Err(err).Int("pid", currentPid).Msg("Error processing PID")
-				errorChan <- fmt.Errorf("PID %d: %w", currentPid, err)
-				atomic.AddInt32(&errorCount, 1)
-			} else {
-				log.Info().
-					Int("pid", currentPid).
-					Int32("processed_count", currentProcessed).
-					Int("total_pids", len(pids)).
-					Msg("Successfully processed PID")
-			}
-		}(pid)
-	}
-
-	log.Info().Msg("All processing jobs launched. Waiting for completion")
-	wg.Wait()
-	close(errorChan)
-	log.Info().Msg("All processing jobs finished")
-
-	var errorsCollected []error
-	for err := range errorChan {
-		errorsCollected = append(errorsCollected, err)
-	}
-
-	duration := time.Since(startTime)
-	finalProcessedCount := atomic.LoadInt32(&processedCount)
-	finalErrorCount := atomic.LoadInt32(&errorCount)
-
-	log.Info().
-		Dur("duration", duration).
-		Int32("processed_count", finalProcessedCount).
-		Int32("error_count", finalErrorCount).
-		Msg("Update process finished")
-
-	if len(errorsCollected) > 0 {
-		log.Warn().Msg("Update process completed with errors")
-		errorSummary := fmt.Sprintf("encountered %d errors during update:", len(errorsCollected))
-		for i, e := range errorsCollected {
-			if i < 10 {
-				errorSummary += fmt.Sprintf("\n - %v", e)
-			} else if i == 10 {
-				errorSummary += "\n - ... (more errors logged above)"
-				break
-			}
-		}
-		return errors.New(errorSummary)
-	}
-
-	log.Info().Msg("Successfully processed all PIDs without errors.")
-	return nil
-}
-
-func triggerUpdateAllHandler(c *fiber.Ctx) error {
-	limit := 1
-
-	log.Info().Int("concurrency_limit", limit).Msg("Received request to trigger Pixiv update process")
-	go func(requestedLimit int) {
-		finishTask := beginMaintenanceJobTask()
-		defer finishTask()
-		log.Info().Int("concurrency_limit", requestedLimit).Msg("Starting background Pixiv update task...")
-		err := updateAllPixivImages(requestedLimit)
-		if err != nil {
-			recordRecentFailure()
-			log.Error().Err(err).Msg("Background Pixiv update task finished with error")
-		} else {
-			log.Info().Msg("Background Pixiv update task finished successfully")
-		}
-	}(limit)
-
-	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
-		"message":           "Pixiv image update process initiated.",
-		"concurrency_limit": limit,
-		"status_check_info": "Check server logs for progress and completion status.",
-		"timestamp":         time.Now(),
-	})
-}
-
-func updateAllPixivImagesChecker(concurrencyLimit int) error {
-	// 鐠囥儱鍤遍弫棰佺矌閻劋绨崘宥嗩偧閺屻儴顕梑ookmark娑?閻ㄥ嫮鏁炬担婊堝櫢閺傛媽骞忛崣鏍电礉闁灝鍘ら崶鐘电秹缂佹粓妫舵０妯荤梾閼惧嘲褰囬崚鏉挎禈閻?
-	log.Info().Msg("Starting update process for all Pixiv images")
-
-	pids, err := database.GetPidsByBookmarkRangeCurrent(0, 0)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to get all PIDs from database") // Structured error logging
-		return fmt.Errorf("failed to get pids to update: %w", err)
-	}
-
-	if len(pids) == 0 {
-		log.Info().Msg("No PIDs found in the database. Nothing to update.")
-		return nil
-	}
-
-	log.Info().
-		Int("pid_count", len(pids)).
-		Int("concurrency_limit", concurrencyLimit).
-		Msg("Found PIDs to process. Starting concurrent updates")
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrencyLimit)
-	errorChan := make(chan error, len(pids))
-	var errorCount int32 = 0
-	var processedCount int32 = 0
-
-	startTime := time.Now()
-	for _, pid := range pids {
-		wg.Add(1)
-		sem <- struct{}{}
-
-		go func(currentPid int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			log.Debug().Int("pid", currentPid).Msg("Processing PID")
-			_, err := fetchPixivIllustDataFromPixiv(strconv.Itoa(currentPid), "http://localhost:7890")
-
-			atomic.AddInt32(&processedCount, 1)
-			currentProcessed := atomic.LoadInt32(&processedCount)
-
-			if err != nil {
-				log.Error().Err(err).Int("pid", currentPid).Msg("Error processing PID")
-				errorChan <- fmt.Errorf("PID %d: %w", currentPid, err)
-				atomic.AddInt32(&errorCount, 1)
-			} else {
-				log.Info().
-					Int("pid", currentPid).
-					Int32("processed_count", currentProcessed).
-					Int("total_pids", len(pids)).
-					Msg("Successfully processed PID")
-			}
-		}(pid)
-	}
-
-	log.Info().Msg("All processing jobs launched. Waiting for completion")
-	wg.Wait()
-	close(errorChan)
-	log.Info().Msg("All processing jobs finished")
-
-	var errorsCollected []error
-	for err := range errorChan {
-		errorsCollected = append(errorsCollected, err)
-	}
-
-	duration := time.Since(startTime)
-	finalProcessedCount := atomic.LoadInt32(&processedCount)
-	finalErrorCount := atomic.LoadInt32(&errorCount)
-
-	log.Info().
-		Dur("duration", duration).
-		Int32("processed_count", finalProcessedCount).
-		Int32("error_count", finalErrorCount).
-		Msg("Update process finished")
-
-	if len(errorsCollected) > 0 {
-		log.Warn().Msg("Update process completed with errors")
-		errorSummary := fmt.Sprintf("encountered %d errors during update:", len(errorsCollected))
-		for i, e := range errorsCollected {
-			if i < 10 {
-				errorSummary += fmt.Sprintf("\n - %v", e)
-			} else if i == 10 {
-				errorSummary += "\n - ... (more errors logged above)"
-				break
-			}
-		}
-		return errors.New(errorSummary)
-	}
-
-	log.Info().Msg("Successfully processed all PIDs without errors.")
-	return nil
-}
-
-func triggerUpdateAllHandlerChecker(c *fiber.Ctx) error {
-	limit := 1
-
-	log.Info().Int("concurrency_limit", limit).Msg("Received request to trigger Pixiv update process")
-	go func(requestedLimit int) {
-		finishTask := beginMaintenanceJobTask()
-		defer finishTask()
-		log.Info().Int("concurrency_limit", requestedLimit).Msg("Starting background Pixiv update task...")
-		err := updateAllPixivImagesChecker(requestedLimit)
-		if err != nil {
-			recordRecentFailure()
-			log.Error().Err(err).Msg("Background Pixiv update task finished with error")
-		} else {
-			log.Info().Msg("Background Pixiv update task finished successfully")
-		}
-	}(limit)
-
-	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
-		"message":           "Pixiv image update process initiated.",
-		"concurrency_limit": limit,
-		"status_check_info": "Check server logs for progress and completion status.",
-		"timestamp":         time.Now(),
-	})
 }

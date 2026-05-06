@@ -18,8 +18,7 @@ func currentOwnerUserID() (int, error) {
 
 func CreateAuthor(author structs.Author) (int, error) {
 	result, err := db.Exec(
-		"INSERT INTO author (owner_user_id, name, uid, avatar_url, avatar_updated_at) VALUES (?, ?, ?, ?, ?)",
-		author.ID,
+		"INSERT INTO author (name, uid, avatar_url, avatar_updated_at) VALUES (?, ?, ?, ?)",
 		author.Name,
 		author.UID,
 		author.AvatarURL,
@@ -38,18 +37,13 @@ func CreateAuthor(author structs.Author) (int, error) {
 }
 
 func GetAuthorByNameCurrent(name string) (structs.Author, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return structs.Author{}, err
-	}
-	return GetAuthorByName(ownerUserID, name)
+	return GetAuthorByName(name)
 }
 
-func GetAuthorByName(ownerUserID int, name string) (structs.Author, error) {
+func GetAuthorByName(name string) (structs.Author, error) {
 	var author structs.Author
 	row := db.QueryRow(
-		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE owner_user_id = ? AND name = ?",
-		ownerUserID,
+		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE name = ?",
 		name,
 	)
 	err := scanAuthorRow(row, &author)
@@ -63,18 +57,13 @@ func GetAuthorByName(ownerUserID int, name string) (structs.Author, error) {
 }
 
 func GetAuthorByUIDCurrent(uid string) (structs.Author, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return structs.Author{}, err
-	}
-	return GetAuthorByUID(ownerUserID, uid)
+	return GetAuthorByUID(uid)
 }
 
-func GetAuthorByUID(ownerUserID int, uid string) (structs.Author, error) {
+func GetAuthorByUID(uid string) (structs.Author, error) {
 	var author structs.Author
 	row := db.QueryRow(
-		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE owner_user_id = ? AND uid = ?",
-		ownerUserID,
+		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE uid = ?",
 		uid,
 	)
 	err := scanAuthorRow(row, &author)
@@ -88,18 +77,13 @@ func GetAuthorByUID(ownerUserID int, uid string) (structs.Author, error) {
 }
 
 func GetAuthorByIdCurrent(id int) (structs.Author, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return structs.Author{}, err
-	}
-	return GetAuthorById(ownerUserID, id)
+	return GetAuthorById(id)
 }
 
-func GetAuthorById(ownerUserID int, id int) (structs.Author, error) {
+func GetAuthorById(id int) (structs.Author, error) {
 	var author structs.Author
 	row := db.QueryRow(
-		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE owner_user_id = ? AND id = ?",
-		ownerUserID,
+		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE id = ?",
 		id,
 	)
 	err := scanAuthorRow(row, &author)
@@ -113,14 +97,10 @@ func GetAuthorById(ownerUserID int, id int) (structs.Author, error) {
 }
 
 func GetAuthorsByIdsCurrent(ids []int) (map[int]structs.Author, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return nil, err
-	}
-	return GetAuthorsByIds(ownerUserID, ids)
+	return GetAuthorsByIds(ids)
 }
 
-func GetAuthorsByIds(ownerUserID int, ids []int) (map[int]structs.Author, error) {
+func GetAuthorsByIds(ids []int) (map[int]structs.Author, error) {
 	authors := make(map[int]structs.Author)
 	ids = uniqueInts(ids)
 	if len(ids) == 0 {
@@ -133,8 +113,8 @@ func GetAuthorsByIds(ownerUserID int, ids []int) (map[int]structs.Author, error)
 	}
 
 	rows, err := db.Query(
-		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE owner_user_id = ? AND id IN ("+buildPlaceholders(len(ids))+")",
-		append([]interface{}{ownerUserID}, args...)...,
+		"SELECT id, name, uid, COALESCE(avatar_url, ''), COALESCE(avatar_updated_at, 0) FROM author WHERE id IN ("+buildPlaceholders(len(ids))+")",
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -155,19 +135,15 @@ func GetAuthorsByIds(ownerUserID int, ids []int) (map[int]structs.Author, error)
 }
 
 func GetOrCreateAuthorCurrent(author structs.Author) (structs.Author, error) {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return structs.Author{}, err
-	}
-	return GetOrCreateAuthor(ownerUserID, author)
+	return GetOrCreateAuthor(author)
 }
 
-func GetOrCreateAuthor(ownerUserID int, author structs.Author) (structs.Author, error) {
+func GetOrCreateAuthor(author structs.Author) (structs.Author, error) {
 	if author.UID != "" {
-		existingAuthor, err := GetAuthorByUID(ownerUserID, author.UID)
+		existingAuthor, err := GetAuthorByUID(author.UID)
 		if err == nil {
 			if existingAuthor.Name != author.Name && author.Name != "" {
-				_, updateErr := db.Exec("UPDATE author SET name = ? WHERE owner_user_id = ? AND id = ?", author.Name, ownerUserID, existingAuthor.ID)
+				_, updateErr := db.Exec("UPDATE author SET name = ? WHERE id = ?", author.Name, existingAuthor.ID)
 				if updateErr == nil {
 					existingAuthor.Name = author.Name
 				}
@@ -179,10 +155,10 @@ func GetOrCreateAuthor(ownerUserID int, author structs.Author) (structs.Author, 
 		}
 	}
 
-	existingAuthor, err := GetAuthorByName(ownerUserID, author.Name)
+	existingAuthor, err := GetAuthorByName(author.Name)
 	if err == nil {
 		if existingAuthor.UID == "" && author.UID != "" {
-			_, updateErr := db.Exec("UPDATE author SET uid = ? WHERE owner_user_id = ? AND id = ?", author.UID, ownerUserID, existingAuthor.ID)
+			_, updateErr := db.Exec("UPDATE author SET uid = ? WHERE id = ?", author.UID, existingAuthor.ID)
 			if updateErr == nil {
 				existingAuthor.UID = author.UID
 			}
@@ -190,7 +166,6 @@ func GetOrCreateAuthor(ownerUserID int, author structs.Author) (structs.Author, 
 		return existingAuthor, nil
 	} else if err == sql.ErrNoRows {
 		newAuthor := structs.Author{
-			ID:              ownerUserID,
 			Name:            author.Name,
 			UID:             author.UID,
 			AvatarURL:       author.AvatarURL,
@@ -209,22 +184,17 @@ func GetOrCreateAuthor(ownerUserID int, author structs.Author) (structs.Author, 
 }
 
 func UpdateAuthorAvatarByUIDCurrent(uid string, avatarURL string, updatedAt int64) error {
-	ownerUserID, err := currentOwnerUserID()
-	if err != nil {
-		return err
-	}
-	return UpdateAuthorAvatarByUID(ownerUserID, uid, avatarURL, updatedAt)
+	return UpdateAuthorAvatarByUID(uid, avatarURL, updatedAt)
 }
 
-func UpdateAuthorAvatarByUID(ownerUserID int, uid string, avatarURL string, updatedAt int64) error {
+func UpdateAuthorAvatarByUID(uid string, avatarURL string, updatedAt int64) error {
 	if updatedAt <= 0 {
 		updatedAt = time.Now().Unix()
 	}
 	_, err := db.Exec(
-		"UPDATE author SET avatar_url = ?, avatar_updated_at = ? WHERE owner_user_id = ? AND uid = ?",
+		"UPDATE author SET avatar_url = ?, avatar_updated_at = ? WHERE uid = ?",
 		avatarURL,
 		updatedAt,
-		ownerUserID,
 		uid,
 	)
 	return err
